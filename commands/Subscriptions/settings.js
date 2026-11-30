@@ -23,6 +23,7 @@ const MUSIC_EMOJIS = require('../../utils/musicEmojis');
 const { getEmbedColor, refreshEmbedColor } = require('../../utils/embedColor');
 const { createTintedControlEmojis } = require('../../utils/subControlEmojis');
 const { buildSubscriptionBotsAddedDm } = require('../../utils/subscriptionDm');
+const { claimBotsForServer } = require('../../utils/botAllocator');
 const {
     applyProfileToClient,
     getSubBotProfile,
@@ -510,17 +511,15 @@ module.exports = {
                 const serverId = template?.Server || subInfo?.server;
                 if (!template || !serverId) throw new Error('تعذر العثور على إعدادات الاشتراك أو السيرفر.');
 
-                const stock = [...(store.get('bots') || [])];
-                if (stock.length < count) throw new Error(`المتاح في الستوك الآن: ${stock.length} بوت.`);
-
-                const assigned = stock.splice(0, count);
+                const stockCount = (store.get('bots') || []).length;
+                if (stockCount < count) throw new Error(`المتاح في الستوك الآن: ${stockCount} بوت.`);
                 const templateBot = runningBots.get(subscriptionTokens[0]?.token);
                 const profile = profileFromClient(templateBot, getSubBotProfile());
-                let assets = { avatarData: null, bannerData: null };
-                try { assets = await resolveProfileAssets(profile); } catch {}
                 const existingNames = subscriptionTokens
                     .map(entry => runningBots.get(entry.token)?.user?.username)
                     .filter(Boolean);
+                const allocation = await claimBotsForServer({ serverId, count });
+                const assigned = allocation.selected;
                 const names = buildSequentialSubBotNames(profile, existingNames, assigned.length);
                 const inherited = { ...template };
                 const addedEntries = assigned.map((bot, index) => ({
@@ -539,7 +538,6 @@ module.exports = {
                     profileName: names[index],
                 }));
 
-                store.set('bots', stock);
                 store.set('tokens', [...freshTokens, ...addedEntries]);
                 const timeData = store.get('time') || [];
                 const entry = timeData.find(item => item.code === code);
@@ -548,24 +546,29 @@ module.exports = {
                     entry.botsCount = subscriptionTokens.length + addedEntries.length;
                     store.set('time', timeData);
                 }
+                store.flushSync();
 
-                // Persist before starting clients so a restart can safely recover
-                // every allocated bot even if one login fails.
-                await Promise.allSettled(addedEntries.map(entry =>
-                    runsys(entry.token, serverId).catch(error => {
-                        console.error(`[settings:add-bots] failed to start …${String(entry.token).slice(-6)}:`, error?.message || error);
-                    }),
-                ));
-                await Promise.allSettled(addedEntries.map(async entry => {
-                    const bot = runningBots.get(entry.token);
-                    if (!bot) throw new Error('bot is not running');
-                    await applyProfileToClient(bot, entry.token, {
-                        profile,
-                        assets,
-                        name: entry.profileName,
-                    });
-                }));
-                await notifyOwnerOfAddedBots(code, addedEntries, subscriptionTokens.length + addedEntries.length);
+                // The durable allocation is complete; avoid keeping the admin
+                // interaction open while Discord logins/profile edits finish.
+                void (async () => {
+                    let assets = { avatarData: null, bannerData: null };
+                    try { assets = await resolveProfileAssets(profile); } catch {}
+                    await Promise.allSettled(addedEntries.map(entry =>
+                        runsys(entry.token, serverId).catch(error => {
+                            console.error(`[settings:add-bots] failed to start …${String(entry.token).slice(-6)}:`, error?.message || error);
+                        }),
+                    ));
+                    await Promise.allSettled(addedEntries.map(async entry => {
+                        const bot = runningBots.get(entry.token);
+                        if (!bot) throw new Error('bot is not running');
+                        await applyProfileToClient(bot, entry.token, {
+                            profile,
+                            assets,
+                            name: entry.profileName,
+                        });
+                    }));
+                    await notifyOwnerOfAddedBots(code, addedEntries, subscriptionTokens.length + addedEntries.length);
+                })().catch(error => console.error('[settings:add-bots] background setup failed:', error?.message || error));
                 return { added: addedEntries.length, total: subscriptionTokens.length + addedEntries.length };
             } finally {
                 activeStockAssignments.delete(code);
@@ -3164,7 +3167,7 @@ module.exports = {
                                         content: '',
                                         embeds: [new EmbedBuilder()
                                             .setTitle('Bots Added To Subscription')
-                                            .setDescription('تمت إضافة البوتات من الستوك بنجاح، وتم إرسال روابط الدعوة لصاحب الاشتراك في الخاص.')
+                                            .setDescription('تم تخصيص البوتات من الستوك بنجاح. يجري تشغيلها وتطبيق الإعدادات وإرسال روابط الدعوة لصاحب الاشتراك في الخلفية.')
                                             .addFields(
                                                 { name: 'Subscription ID', value: `\`${modalCode}\``, inline: true },
                                                 { name: 'Added Bots', value: `\`${result.added}\``, inline: true },

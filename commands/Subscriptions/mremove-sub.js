@@ -5,6 +5,7 @@ const store = require('../../utils/store');
 const { check } = require('../../utils/rateLimit');
 const { getEmbedColor } = require('../../utils/embedColor');
 const { buildSubscriptionRemovedDm } = require('../../utils/subscriptionDm');
+const { releaseBotsToStock } = require('../../utils/botAllocator');
 
 module.exports = {
   name: 'musicremovesub',
@@ -105,9 +106,7 @@ async function executeRemoval(code, message, client) {
     tokensArray = tokensArray.filter(t => t.code !== code);
     store.set('tokens', tokensArray);
 
-    let botsArray = store.get('bots') || [];
-    tokensToRemove.forEach(t => botsArray.push({ token: t.token }));
-    store.set('bots', botsArray);
+    store.flushSync();
 
 	    message.channel.send(`**Subscription Removed**\nتم حذف الاشتراك \`${code}\` بنجاح. سيتم تنظيف البوتات الآن.`);
 
@@ -145,6 +144,7 @@ async function executeRemoval(code, message, client) {
         await applyProfileToToken(t.token, { profile, leaveGuilds: true });
       } catch (e) { console.error(`Error cleaning bot ${t.token.slice(0,10)}...:`, e); }
     }
+    await releaseBotsToStock(tokensToRemove);
 	  } catch (e) {
 	    console.error(e);
 	    message.reply("**Removal Failed**\nحدث خطأ أثناء التنفيذ.");

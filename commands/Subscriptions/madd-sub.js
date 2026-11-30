@@ -209,6 +209,7 @@ module.exports = {
             serverId = val;
             await mSubmit.deferUpdate();
             collector.stop('FINISH');
+            await prompt.edit({ embeds: [baseEmbed().setTitle('Processing... | جاري فحص المخزون وتخصيص البوتات')], components: [] }).catch(() => {});
           } catch { /* ignore timeout */ }
         }
       }

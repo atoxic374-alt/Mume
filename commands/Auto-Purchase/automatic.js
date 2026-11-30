@@ -226,12 +226,13 @@ function saveRequests(requests) {
 
 function cleanupRequests() {
   const now = Date.now();
-  const requests = readRequests().filter(req => {
+  const current = readRequests();
+  const requests = current.filter(req => {
     if (req.status === 'awaiting_invoice' && Number(req.expiresAt || 0) <= now) return false;
     if (['approved', 'rejected', 'expired'].includes(req.status) && now - Number(req.updatedAt || req.createdAt || 0) > 24 * 60 * 60 * 1000) return false;
     return true;
   });
-  saveRequests(requests);
+  if (requests.length !== current.length) saveRequests(requests);
 }
 
 function updateRequest(id, patch) {
@@ -737,12 +738,14 @@ function renewRequestRows(reqId, disabled = false) {
 }
 
 async function startPurchase(interaction, count, serverId, durationMs, durationLabel, durationDays) {
+  const deferred = await interaction.deferReply({ flags: MessageFlags.Ephemeral }).then(() => true).catch(() => false);
+  if (!deferred) return;
+
   const stock = getFreeStockCount();
   if (stock < count) {
-    return interaction.reply({
+    return interaction.editReply({
       embeds: [quickEmbed(interaction.client, interaction.user, 'error',
         `**Stock | المخزون**\nالمخزون غير كافي. المتاح الآن : \`${stock}\` بوت وطلبك \`${count}\` بوت.`)],
-      flags: MessageFlags.Ephemeral,
     }).catch(() => {});
   }
 
@@ -756,9 +759,8 @@ async function startPurchase(interaction, count, serverId, durationMs, durationL
     const desc = existing.status === 'awaiting_invoice'
       ? '**طلب معلق**\nلديك طلب شراء بانتظار الفاتورة. أرسل صورة الفاتورة في الخاص أو انتظر انتهاء مهلة الـ 12 ساعة.'
       : '**طلب قيد المراجعة**\nطلبك وصل للإدارة وبانتظار الرد. يرجى الانتظار.';
-    return interaction.reply({
+    return interaction.editReply({
       embeds: [quickEmbed(interaction.client, interaction.user, 'warning', desc)],
-      flags: MessageFlags.Ephemeral,
     }).catch(() => {});
   }
 
@@ -805,12 +807,12 @@ async function startPurchase(interaction, count, serverId, durationMs, durationL
     );
 
   const dmOk = await interaction.user.send({ embeds: [dmEmbed] }).then(() => true).catch(() => false);
-  return interaction.reply({
+  if (!dmOk) saveRequests(readRequests().filter(item => item.id !== req.id));
+  return interaction.editReply({
     embeds: [quickEmbed(interaction.client, interaction.user, dmOk ? 'success' : 'error',
       dmOk
         ? '**تم إرسال الفاتورة في الخاص**\nأرسل صورة الفاتورة هناك خلال **12 ساعة**.'
         : '**تعذّر إرسال الخاص**\nافتح رسائل الخاص (Privacy Settings) ثم اضغط Buy مجدداً.')],
-    flags: MessageFlags.Ephemeral,
   }).catch(() => {});
 }
 
@@ -898,6 +900,9 @@ async function requestAddBots(interaction, code, count) {
     currency,
     createdAt: Date.now(),
   };
+  const deferred = await interaction.deferReply({ flags: MessageFlags.Ephemeral }).then(() => true).catch(() => false);
+  if (!deferred) return;
+
   const requests = readRequests();
   requests.push(req);
   saveRequests(requests);
@@ -912,9 +917,12 @@ async function requestAddBots(interaction, code, count) {
       requestChannelId: msg.channelId,
       requestGuildId: msg.guildId || null,
     });
+  } else {
+    saveRequests(readRequests().filter(item => item.id !== req.id));
+    return interaction.editReply({ content: '**تعذر إرسال الطلب للإدارة. حاول مرة أخرى بعد قليل.**' }).catch(() => {});
   }
 
-  return interaction.reply({
+  return interaction.editReply({
     embeds: [quickEmbed(interaction.client, interaction.user, 'success', [
       `**تم إرسال طلب إضافة \`${count}\` بوت**`,
       '',
@@ -923,7 +931,6 @@ async function requestAddBots(interaction, code, count) {
       '',
       `**الوجهة :** *${requestTargetLabel()}*`,
     ].join('\n'))],
-    flags: MessageFlags.Ephemeral,
   }).catch(() => {});
 }
 
@@ -991,12 +998,18 @@ async function approveAddBots(interaction, reqId) {
   const entry = findSubscription(req.code, req.userId);
   if (!entry) return interaction.reply({ content: '**Subscription :** *الاشتراك غير موجود.*', flags: MessageFlags.Ephemeral });
 
+  const deferred = await interaction.deferReply({ flags: MessageFlags.Ephemeral }).then(() => true).catch(error => {
+    console.error('[approveAddBots] failed to acknowledge interaction:', error?.message || error);
+    return false;
+  });
+  if (!deferred) return;
+
   let allocation;
   try {
     allocation = await claimBotsForServer({ serverId: entry.server, count: req.count });
   } catch (error) {
     console.error('[approveAddBots] bot allocation failed:', error?.message || error);
-    return interaction.reply({ content: '**Stock :** *لا توجد بوتات صالحة كافية، أو لم يتم العثور على بوتات كافية داخل/خارج السيرفر.*', flags: MessageFlags.Ephemeral });
+    return interaction.editReply({ content: '**Stock :** *لا توجد بوتات صالحة كافية، أو لم يتم العثور على بوتات كافية داخل/خارج السيرفر.*' }).catch(() => {});
   }
 
   const given = allocation.selected;
@@ -1033,10 +1046,11 @@ async function approveAddBots(interaction, reqId) {
   // ──────────────────────────────────────────────────────────────────────────
 
   const updated = updateRequest(req.id, { status: 'approved' });
-  await interaction.update({
+  await interaction.message.edit({
     embeds: [buildAddBotsRequestEmbed(interaction.client, updated)],
     components: addBotsRequestRows(req.id, true),
   }).catch(() => {});
+  await interaction.editReply({ content: '**تم قبول طلب إضافة البوتات.**' }).catch(() => {});
 
   const user = await interaction.client.users.fetch(req.userId).catch(() => null);
   if (user) {
@@ -1076,6 +1090,13 @@ async function rejectRequest(client, reqMessage, reqId, type = 'add', reason = '
     if (reason) typeDesc += `\n\n**السبب :** *${reason}*`;
     user.send({ embeds: [quickEmbed(client, user, 'error', typeDesc)] }).catch(() => {});
   }
+}
+
+async function rejectFromModal(submit, client, savedMsg, reqId, type, reason, confirmation) {
+  const deferred = await submit.deferReply({ flags: MessageFlags.Ephemeral }).then(() => true).catch(() => false);
+  if (!deferred) return;
+  await rejectRequest(client, savedMsg, reqId, type, reason);
+  return submit.editReply({ embeds: [quickEmbed(client, submit.user, 'success', confirmation)] }).catch(() => {});
 }
 
 async function startRenewal(interaction, code) {
@@ -1123,6 +1144,9 @@ async function startRenewal(interaction, code) {
 }
 
 async function doStartRenewal(interaction, code, durationMs, durationLabel, durationDays) {
+  const deferred = await interaction.deferUpdate().then(() => true).catch(() => false);
+  if (!deferred) return;
+
   const req = {
     id: randomId(10),
     type: 'renewal',
@@ -1163,6 +1187,7 @@ async function doStartRenewal(interaction, code, durationMs, durationLabel, dura
     );
 
   const dmOk = await interaction.user.send({ embeds: [dmEmbed] }).then(() => true).catch(() => false);
+  if (!dmOk) saveRequests(readRequests().filter(item => item.id !== req.id));
   const confirmEmbed = quickEmbed(
     interaction.client, interaction.user, dmOk ? 'success' : 'error',
     dmOk
@@ -1170,8 +1195,7 @@ async function doStartRenewal(interaction, code, durationMs, durationLabel, dura
       : '**تعذّر إرسال الخاص**\nافتح رسائل الخاص (Privacy Settings) ثم اضغط Renew مجدداً.',
   );
   const confirmPayload = { embeds: [confirmEmbed], components: [], flags: MessageFlags.Ephemeral };
-  if (interaction.replied || interaction.deferred) return interaction.editReply(confirmPayload).catch(() => {});
-  return interaction.update(confirmPayload).catch(() => {});
+  return interaction.editReply(confirmPayload).catch(() => {});
 }
 
 async function handleInvoiceDm(client, message) {
@@ -1232,12 +1256,18 @@ async function acceptPurchase(interaction, reqId) {
     return interaction.reply({ content: '**Duration :** *المدة غير محددة في الطلب. اطلب من المستخدم إعادة الطلب.*', flags: MessageFlags.Ephemeral });
   }
 
+  const deferred = await interaction.deferReply({ flags: MessageFlags.Ephemeral }).then(() => true).catch(error => {
+    console.error('[acceptPurchase] failed to acknowledge interaction:', error?.message || error);
+    return false;
+  });
+  if (!deferred) return;
+
   let allocation;
   try {
     allocation = await claimBotsForServer({ serverId: req.serverId, count: req.count });
   } catch (error) {
     console.error('[acceptPurchase] bot allocation failed:', error?.message || error);
-    return interaction.reply({ content: '**Stock :** *لا توجد بوتات صالحة كافية، أو لم يتم العثور على بوتات كافية داخل/خارج السيرفر.*', flags: MessageFlags.Ephemeral });
+    return interaction.editReply({ content: '**Stock :** *لا توجد بوتات صالحة كافية، أو لم يتم العثور على بوتات كافية داخل/خارج السيرفر.*' }).catch(() => {});
   }
 
   const code = `#${randomId(5)}`;
@@ -1282,10 +1312,9 @@ async function acceptPurchase(interaction, reqId) {
   // ──────────────────────────────────────────────────────────────────────────
 
   const updated = updateRequest(reqId, { status: 'approved', duration: durationLabel, code });
-  await interaction.reply({
+  await interaction.editReply({
     embeds: [quickEmbed(interaction.client, interaction.user, 'success',
       `**تم قبول الشراء وتفعيل الاشتراك**\nكود الاشتراك : \`${code}\`\nالمدة : **${durationLabel}** (${req.durationDays || '?'} يوم)\nالمستخدم : <@${req.userId}>`)],
-    flags: MessageFlags.Ephemeral,
   }).catch(() => {});
   await interaction.message.edit({
     embeds: [buildPurchaseRequestEmbed(interaction.client, updated)],
@@ -1323,15 +1352,20 @@ async function acceptRenewal(interaction, reqId) {
   const entry = timeArray.find(item => item.code === req.code && item.user === req.userId);
   if (!entry) return interaction.reply({ content: '**Subscription :** *الاشتراك غير موجود في قاعدة البيانات.*', flags: MessageFlags.Ephemeral });
 
+  const deferred = await interaction.deferReply({ flags: MessageFlags.Ephemeral }).then(() => true).catch(error => {
+    console.error('[acceptRenewal] failed to acknowledge interaction:', error?.message || error);
+    return false;
+  });
+  if (!deferred) return;
+
   const prevExpiry = entry.expirationTime;
   entry.expirationTime += durationMs;
   store.set('time', timeArray);
 
   const updated = updateRequest(reqId, { status: 'approved', duration: durationLabel });
-  await interaction.reply({
+  await interaction.editReply({
     embeds: [quickEmbed(interaction.client, interaction.user, 'success',
       `**تم قبول التجديد**\nالاشتراك : \`${req.code}\`\nمضاف : **${durationLabel}** (${req.durationDays || '?'} يوم)\nالمستخدم : <@${req.userId}>`)],
-    flags: MessageFlags.Ephemeral,
   }).catch(() => {});
   await interaction.message.edit({
     embeds: [buildRenewRequestEmbed(interaction.client, updated)],
@@ -2187,7 +2221,6 @@ async function handlePricingCalculator(interaction) {
 async function handleInteraction(interaction) {
   const id = interaction.customId || '';
   if (!id.startsWith('auto_')) return;
-  cleanupRequests();
 
   if (interaction.isButton()) {
     if (id === 'auto_admin_target') return handleAdminTarget(interaction);
@@ -2444,8 +2477,7 @@ async function handleInteraction(interaction) {
       }).catch(() => null);
       if (!submit) return;
       const reason = submit.fields.getTextInputValue('reason').trim();
-      await rejectRequest(interaction.client, savedMsg, reqId, 'add', reason);
-      return submit.reply({ embeds: [quickEmbed(interaction.client, interaction.user, 'success', '**تم رفض الطلب وإشعار المستخدم.**')], flags: MessageFlags.Ephemeral }).catch(() => {});
+      return rejectFromModal(submit, interaction.client, savedMsg, reqId, 'add', reason, '**تم رفض الطلب وإشعار المستخدم.**');
     }
     if (id.startsWith('auto_renew_accept_')) return acceptRenewal(interaction, id.slice('auto_renew_accept_'.length));
     if (id.startsWith('auto_renew_reject_')) {
@@ -2470,8 +2502,7 @@ async function handleInteraction(interaction) {
       }).catch(() => null);
       if (!submit) return;
       const reason = submit.fields.getTextInputValue('reason').trim();
-      await rejectRequest(interaction.client, savedMsg, reqId, 'renew', reason);
-      return submit.reply({ embeds: [quickEmbed(interaction.client, interaction.user, 'success', '**تم رفض طلب التجديد وإشعار المستخدم.**')], flags: MessageFlags.Ephemeral }).catch(() => {});
+      return rejectFromModal(submit, interaction.client, savedMsg, reqId, 'renew', reason, '**تم رفض طلب التجديد وإشعار المستخدم.**');
     }
     if (id.startsWith('auto_purchase_accept_')) return acceptPurchase(interaction, id.slice('auto_purchase_accept_'.length));
     if (id.startsWith('auto_purchase_reject_')) {
@@ -2496,8 +2527,7 @@ async function handleInteraction(interaction) {
       }).catch(() => null);
       if (!submit) return;
       const reason = submit.fields.getTextInputValue('reason').trim();
-      await rejectRequest(interaction.client, savedMsg, reqId, 'purchase', reason);
-      return submit.reply({ embeds: [quickEmbed(interaction.client, interaction.user, 'success', '**تم رفض طلب الشراء وإشعار المستخدم.**')], flags: MessageFlags.Ephemeral }).catch(() => {});
+      return rejectFromModal(submit, interaction.client, savedMsg, reqId, 'purchase', reason, '**تم رفض طلب الشراء وإشعار المستخدم.**');
     }
   }
 

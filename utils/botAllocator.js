@@ -8,9 +8,15 @@ const store = require('./store');
 const { reconcileTokenStores } = require('./tokenReconciler');
 
 const SERVER_ID_RE = /^\d{17,20}$/;
-const INSPECTION_TIMEOUT_MS = Math.max(3000, Number(process.env.BOT_STOCK_INSPECTION_TIMEOUT_MS || 10000));
-const RUNNING_READY_WAIT_MS = Math.max(1000, Number(process.env.BOT_STOCK_READY_WAIT_MS || 5000));
-const INSPECTION_CONCURRENCY = Math.max(1, Math.min(10, Number(process.env.BOT_STOCK_INSPECTION_CONCURRENCY || 5)));
+function boundedInteger(value, fallback, min, max) {
+  const parsed = Number(value);
+  if (!Number.isFinite(parsed)) return fallback;
+  return Math.max(min, Math.min(max, Math.floor(parsed)));
+}
+
+const INSPECTION_TIMEOUT_MS = boundedInteger(process.env.BOT_STOCK_INSPECTION_TIMEOUT_MS || 10000, 10000, 3000, 30000);
+const RUNNING_READY_WAIT_MS = boundedInteger(process.env.BOT_STOCK_READY_WAIT_MS || 5000, 5000, 1000, 30000);
+const INSPECTION_CONCURRENCY = boundedInteger(process.env.BOT_STOCK_INSPECTION_CONCURRENCY || 8, 8, 1, 10);
 
 // All allocation paths in this process share one queue. This prevents two
 // simultaneous approvals from handing out the same stock token.
@@ -121,7 +127,7 @@ function freeInventory() {
 
 /**
  * Atomically claims free stock for a server.
- * Existing membership is preferred, then valid free bots outside the server.
+ * Existing membership is preferred among inspected candidates, then valid free bots outside the server.
  * Bots are only temporarily logged in for inspection; the manager owns their
  * permanent connection after the caller writes them to tokens.json.
  */
@@ -141,14 +147,22 @@ async function claimBotsForServer({ serverId, count }) {
     }
 
     const runningBots = getRunningBots();
+    candidates.sort((left, right) => {
+      const readyRank = candidate => {
+        const client = runningBots?.get?.(tokenKey(candidate.token));
+        return client?.isReady?.() ? 2 : client ? 1 : 0;
+      };
+      return readyRank(right) - readyRank(left);
+    });
     const inside = [];
     const outside = [];
     const inspection = [];
 
-    // Inspect bounded batches in parallel. This keeps allocation responsive
-    // with a large stock while still stopping as soon as a batch proves that
-    // enough in-server bots have been found. Invalid tokens remain in stock
-    // for the health checker/admin rather than being silently deleted.
+    // Inspect bounded batches in parallel. Stop as soon as enough valid stock
+    // has been confirmed, preferring in-server bots among the inspected set.
+    // This avoids logging in to the entire inventory for every subscription.
+    // Invalid tokens remain in stock for the health checker/admin rather than
+    // being silently deleted.
     for (let offset = 0; offset < candidates.length; offset += INSPECTION_CONCURRENCY) {
       const batch = candidates.slice(offset, offset + INSPECTION_CONCURRENCY);
       const results = await Promise.all(batch.map(async candidate => ({
@@ -161,7 +175,7 @@ async function claimBotsForServer({ serverId, count }) {
         if (!result.valid) continue;
         (result.inServer ? inside : outside).push(candidate);
       }
-      if (inside.length >= requested) break;
+      if (inside.length >= requested || inside.length + outside.length >= requested) break;
     }
 
     const selected = [...inside, ...outside].slice(0, requested);

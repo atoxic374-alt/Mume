@@ -202,7 +202,10 @@ async function handleAddSub(interaction, client) {
           const s2 = await i.awaitModalSubmit({ filter: mi => mi.customId === `sa_ms_${mid}`, time: 60000 });
           const val = s2.fields.getTextInputValue('v').trim();
           if (!/^\d{17,20}$/.test(val)) return s2.reply({ content: statusText('Invalid server ID.', 'ايدي السيرفر غير صحيح.'), flags: MessageFlags.Ephemeral });
-          serverId = val; await s2.update({ content: null, embeds: [baseEmbed().setTitle('Processing... | جاري المعالجة')], components: [] }); coll.stop('FINISH');
+          serverId = val;
+          await s2.deferUpdate();
+          coll.stop('FINISH');
+          await prompt.edit({ content: null, embeds: [baseEmbed().setTitle('Processing... | جاري فحص المخزون وتخصيص البوتات')], components: [] }).catch(() => {});
         } catch {}
       }
     }
@@ -332,9 +335,7 @@ async function executeRemoval(code, interaction, client) {
     let tokensArray = store.get('tokens') || [];
     const toRemove = tokensArray.filter(t => t.code === code);
     store.set('tokens', tokensArray.filter(t => t.code !== code));
-    const bots = store.get('bots') || [];
-    toRemove.forEach(t => bots.push({ token: t.token }));
-    store.set('bots', bots);
+    store.flushSync();
 
     await interaction.editReply({ content: `**Subscription Removed**\nتم حذف الاشتراك \`${code}\` بنجاح. سيتم تنظيف البوتات.`, embeds: [], components: [] });
 
@@ -360,6 +361,7 @@ async function executeRemoval(code, interaction, client) {
         await applyProfileToToken(t.token, { profile, leaveGuilds: true });
       } catch (e) { console.error(`[Subs] cleanup bot error:`, e.message); }
     }
+    await releaseBotsToStock(toRemove);
   } catch (e) { console.error('[Subs] removal error:', e); }
 }
 
@@ -507,13 +509,21 @@ async function handleAddBots(interaction, client) {
       const timeArray = store.get('time') || [];
       const freshEntry = timeArray.find(e => e.code === code);
       if (!freshEntry) return submitted.reply({ content: statusText('Subscription not found.', 'الاشتراك غير موجود.'), flags: MessageFlags.Ephemeral });
-      const givenBots = currentBots.splice(0, count);
+      const deferred = await submitted.deferReply({ flags: MessageFlags.Ephemeral }).then(() => true).catch(() => false);
+      if (!deferred) return;
+      let allocation;
+      try {
+        allocation = await claimBotsForServer({ serverId: freshEntry.server, count });
+      } catch (error) {
+        console.error('[Subs] addBots allocation failed:', error?.message || error);
+        return submitted.editReply({ content: statusText('There are not enough valid bots in stock.', 'لا توجد بوتات صالحة كافية في المخزون.') }).catch(() => {});
+      }
+      const givenBots = allocation.selected;
+      const remainingBots = store.get('bots') || [];
       const tokens = store.get('tokens') || [];
       const { runningBots } = require('../../music');
       const templateBot = runningBots.get(tokens.find(t => t.code === code)?.token);
       const profile = profileFromClient(templateBot, getSubBotProfile());
-      let assets = { avatarData: null, bannerData: null };
-      try { assets = await resolveProfileAssets(profile); } catch {}
       const existingNames = tokens
         .filter(t => t.code === code)
         .map(t => require('../../music').runningBots.get(t.token)?.user?.username)
@@ -533,21 +543,25 @@ async function handleAddBots(interaction, client) {
       freshEntry.botsCount = Number(freshEntry.botsCount || 0) + count;
       store.set('time', timeArray);
       store.set('tokens', tokens);
-      store.set('bots', currentBots);
-      await Promise.allSettled(addedEntries.map(async entry => {
-        await applyProfileToToken(entry.token, {
-          profile,
-          assets,
-          name: entry.profileName,
-          leaveGuilds: true,
-        });
-      }));
-      await submitted.reply({ embeds: [basePanelEmbed(client, 'Bots Added | تمت إضافة البوتات').addFields(
+      store.flushSync();
+      void (async () => {
+        let assets = { avatarData: null, bannerData: null };
+        try { assets = await resolveProfileAssets(profile); } catch {}
+        await Promise.allSettled(addedEntries.map(async entry => {
+          await applyProfileToToken(entry.token, {
+            profile,
+            assets,
+            name: entry.profileName,
+            leaveGuilds: false,
+          });
+        }));
+      })().catch(error => console.error('[Subs] background profile setup failed:', error?.message || error));
+      await submitted.editReply({ embeds: [basePanelEmbed(client, 'Bots Added | تمت إضافة البوتات').addFields(
         { name: 'Subscription ID | رقم الاشتراك', value: `\`${code}\``, inline: true },
         { name: 'Added Bots | البوتات المضافة', value: `\`${count}\``, inline: true },
         { name: 'New Total | الإجمالي الجديد', value: `\`${freshEntry.botsCount}\``, inline: true },
-        { name: 'Remaining Stock | المتبقي', value: `\`${currentBots.length}\``, inline: true },
-      )], flags: MessageFlags.Ephemeral });
+        { name: 'Remaining Stock | المتبقي', value: `\`${remainingBots.length}\``, inline: true },
+      )], content: statusText('Assigned. Profile setup is continuing in the background.', 'تم تخصيص البوتات، ويجري تطبيق الإعدادات في الخلفية.') }).catch(() => {});
       const logCh = client.channels.cache.get(logChannelId);
       if (logCh) logCh.send({ embeds: [basePanelEmbed(client, 'Bots Added to Subscription | تمت إضافة بوتات للاشتراك').addFields(
         { name: 'User | المستخدم', value: `<@${freshEntry.user}>`, inline: true },
