@@ -1805,6 +1805,154 @@ function ensureTrackRequester(track, player, fallbackUser) {
     return requester;
 }
 
+function scheduleNowPlayingFallback(client, player, track, tokenObj = null, fallbackChannel = null) {
+    const identity = trackIdentity(track);
+    if (!client || !player || !identity) return;
+    const data = ensurePlayerData(player);
+    if (!(data.nowPlayingFallbackTimers instanceof Map)) data.nowPlayingFallbackTimers = new Map();
+    if (data.nowPlayingFallbackTimers.has(identity)) return;
+
+    const deadline = Date.now() + 10_000;
+    const attempt = async () => {
+        data.nowPlayingFallbackTimers.delete(identity);
+        let fallbackSendLock = null;
+        try {
+            if (trackIdentity(player.currentTrack) !== identity || (!player.isPlaying && !player.isPaused)) return;
+            if (data.nowPlayingMessage && data.nowPlayingTrackIdentity === identity) return;
+            const startLock = data.nowPlayingSendLock;
+            if (startLock?.identity === identity && Date.now() - Number(startLock.at || 0) < 30_000) {
+                const timer = setTimeout(attempt, 1_500);
+                timer.unref?.();
+                data.nowPlayingFallbackTimers.set(identity, timer);
+                return;
+            }
+            if (data.nowPlayingFallbackIdentity === identity
+                && Date.now() - Number(data.nowPlayingFallbackAt || 0) < 10_000) return;
+
+            const channels = await resolveNowPlayingTextChannels(client, player, tokenObj).catch(() => []);
+            if (fallbackChannel?.send && canSendMusicPanel(fallbackChannel)
+                && !channels.some(channel => channel.id === fallbackChannel.id)) {
+                channels.unshift(fallbackChannel);
+            }
+            const requester = ensureTrackRequester(track, player, null);
+            const artistQuery = artistQueryForTrack(track);
+            const selectedFilter = data.activeFilter || 'clear';
+            const alreadyLiked = requester?.id
+                ? await likes.isLiked(requester.id, track).catch(() => false)
+                : false;
+            data.ui = {
+                requesterId: requester?.id || null,
+                artistTracks: [],
+                artistMenuState: artistQuery?.primary ? 'loading' : 'hidden',
+                selectedFilter,
+                selectedArtistIndex: null,
+                compactPlayLayout: true,
+                liked: alreadyLiked,
+            };
+            const buildPayload = currentTrack => buildNowPlayingV2Payload(
+                client,
+                tokenObj,
+                player,
+                { author: currentTrack?.info?.requester || requester },
+                {
+                    track: currentTrack || track,
+                    requester: currentTrack?.info?.requester || requester,
+                    includeControls: true,
+                    liked: data.ui?.liked ?? alreadyLiked,
+                    artistTracks: data.ui?.artistTracks || [],
+                    artistMenuState: data.ui?.artistMenuState,
+                    selectedFilter: data.ui?.selectedFilter || data.activeFilter || 'clear',
+                    selectedArtistIndex: data.ui?.selectedArtistIndex ?? null,
+                    compactPlayLayout: true,
+                    showProgressLabels: true,
+                    showInfoRow: false,
+                    useEmbedAccent: false,
+                    progressWidth: PLAY_PROGRESS_WIDTH,
+                },
+            );
+            if (trackIdentity(player.currentTrack) !== identity || (!player.isPlaying && !player.isPaused)) return;
+            if (data.nowPlayingMessage && data.nowPlayingTrackIdentity === identity) return;
+            const latestSendLock = data.nowPlayingSendLock;
+            if (latestSendLock?.identity === identity && Date.now() - Number(latestSendLock.at || 0) < 30_000) {
+                const retryTimer = setTimeout(attempt, 1_500);
+                retryTimer.unref?.();
+                data.nowPlayingFallbackTimers.set(identity, retryTimer);
+                return;
+            }
+            fallbackSendLock = { identity, at: Date.now(), starting: true, fallback: true };
+            data.nowPlayingSendLock = fallbackSendLock;
+            for (const channel of channels) {
+                const payload = buildPayload(track);
+                const sent = await channel.send(payload).catch(() => null);
+                if (!sent) continue;
+                rememberTextChannel(player, channel.id);
+                data.nowPlayingMessage = sent;
+                data.nowPlayingToken = track?.track || track?.info?.identifier || track?.info?.title || null;
+                data.nowPlayingTrackIdentity = identity;
+                data.nowPlayingSentAt = Date.now();
+                data.nowPlayingContext = { client, token: tokenObj?.token, track, requester };
+                if (data.nowPlayingSendLock === fallbackSendLock) data.nowPlayingSendLock = null;
+                fallbackSendLock = null;
+                data.nowPlayingFallbackIdentity = identity;
+                data.nowPlayingFallbackAt = Date.now();
+                clearProgressInterval(player, 'fallback panel replaced missing panel');
+                const progressInterval = setInterval(async () => {
+                    if (data.nowPlayingMessage?.id !== sent.id || trackIdentity(player.currentTrack) !== identity) {
+                        clearProgressInterval(player, 'fallback panel no longer current');
+                        return;
+                    }
+                    try {
+                        await safeEditMessage(sent, buildPayload(player.currentTrack || track));
+                    } catch (error) {
+                        warnPlayerOnce(player, `fallback-panel-edit:${sent.id}`, `[NowPlaying] fallback panel update failed: ${error?.message || error}`);
+                    }
+                }, 15_000);
+                progressInterval.unref?.();
+                data.progressInterval = progressInterval;
+                console.warn(`[NowPlaying] resent standard panel for ${identity}`);
+
+                if (artistQuery?.primary) {
+                    runBackground('fallback now-playing suggestions', async () => {
+                        const source = displaySettings(tokenObj).platform;
+                        const timeoutMs = Math.max(3_000, Math.min(20_000, Number(process.env.MUSIC_SUGGESTIONS_TIMEOUT_MS) || 12_000));
+                        const artistTracks = await withTimeout(
+                            resolveArtistTracks(client.poru, artistQuery, source || 'auto', track, 6, {
+                                historySet: autoPlayHistorySet(player),
+                            }),
+                            timeoutMs,
+                            [],
+                        );
+                        if (data.nowPlayingMessage?.id !== sent.id || trackIdentity(player.currentTrack) !== identity) return;
+                        data.ui.artistTracks = artistTracks;
+                        data.ui.artistMenuState = artistTracks.length ? 'ready' : 'empty';
+                        await safeEditMessage(sent, buildPayload(player.currentTrack || track)).catch(() => {});
+                    });
+                }
+                return;
+            }
+            if (data.nowPlayingSendLock === fallbackSendLock) data.nowPlayingSendLock = null;
+            fallbackSendLock = null;
+            if (Date.now() < deadline) {
+                const retryTimer = setTimeout(attempt, 1_500);
+                retryTimer.unref?.();
+                data.nowPlayingFallbackTimers.set(identity, retryTimer);
+            }
+        } catch (error) {
+            if (fallbackSendLock && data.nowPlayingSendLock === fallbackSendLock) data.nowPlayingSendLock = null;
+            console.warn(`[NowPlaying] fallback failed for ${identity}: ${error?.message || error}`);
+            if (Date.now() < deadline) {
+                const retryTimer = setTimeout(attempt, 1_500);
+                retryTimer.unref?.();
+                data.nowPlayingFallbackTimers.set(identity, retryTimer);
+            }
+        }
+    };
+
+    const timer = setTimeout(attempt, 3_000);
+    timer.unref?.();
+    data.nowPlayingFallbackTimers.set(identity, timer);
+}
+
 function recoverableTrackErrorMessage(data) {
     return String(
         data?.reason
@@ -6465,7 +6613,12 @@ module.exports = {
                     TrueMusic.poru.on('trackStart', async (player, track) => {
                 ensurePlayerData(player);
                 const identity = trackIdentity(track);
-                if (startupTrackStartGate) {
+                const fallbackTokenObj = (store.get('tokens') || []).find(item => item.token === token);
+                scheduleNowPlayingFallback(TrueMusic, player, track, fallbackTokenObj);
+                const userRequestedAt = Number(player.data.userRequestedTrackAt || 0);
+                const isFreshUserRequestedTrack = player.data.userRequestedTrackIdentity === identity
+                    && Date.now() - userRequestedAt < 60_000;
+                if (startupTrackStartGate && !isFreshUserRequestedTrack) {
                     const playback = store.get('playback') || {};
                     const saved = Object.entries(playback).find(([key, value]) =>
                         key.startsWith(`${token}:`) && value?.track?.info
@@ -6685,6 +6838,10 @@ module.exports = {
             progressWidth: PLAY_PROGRESS_WIDTH,
         });
 
+        if (player.data.nowPlayingMessage && player.data.nowPlayingTrackIdentity === identity) {
+            player.data.nowPlayingSendLock = null;
+            return;
+        }
         let msg = null;
         let postedChannel = null;
         let lastSendError = null;
@@ -7073,6 +7230,14 @@ module.exports = {
                             files: ['./assets/image/icons/NowPlaying.png'],
                         }));
 
+                                const firstTrack = res.tracks[0];
+                                if (firstTrack?.info) {
+                                    firstTrack.info.requester = message.author;
+                                    player.data.lastRequester = message.author;
+                                    player.data.userRequestedTrackIdentity = trackIdentity(firstTrack);
+                                    player.data.userRequestedTrackAt = Date.now();
+                                    scheduleNowPlayingFallback(TrueMusic, player, firstTrack, tokenObj, message.channel);
+                                }
                                 for (const track of res.tracks) {
                                     track.info.requester = message.author;
                                     player.queue.add(track);
@@ -7081,6 +7246,10 @@ module.exports = {
                             } else {
                                 const track = res.tracks[0];
                                 track.info.requester = message.author;
+                                player.data.lastRequester = message.author;
+                                player.data.userRequestedTrackIdentity = trackIdentity(track);
+                                player.data.userRequestedTrackAt = Date.now();
+                                rememberTextChannel(player, message.channel.id);
                                 player.queue.add(track);
 
                                 if (player.isPlaying) {
@@ -7097,6 +7266,7 @@ module.exports = {
                                     ]);
                                     return;
                                 }
+                                scheduleNowPlayingFallback(TrueMusic, player, track, tokenObj, message.channel);
                                 await bumpQueueVersion(player, 'track_add');
                             }
 
