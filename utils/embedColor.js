@@ -148,10 +148,12 @@ function dominantColorFromPixels(data, width, height) {
         const chroma = max - min;
         const isFlatExtreme = saturation < 0.08 && (lightness < 0.05 || lightness > 0.96);
         const alphaWeight = alpha / 255;
-        const saturationWeight = 0.08 + Math.pow(saturation, 2.35) * 5.2;
-        const chromaWeight = 0.25 + Math.pow(chroma / 255, 1.25) * 2.1;
-        const visibleWeight = 0.62 + Math.min(lightness, 1 - lightness) * 0.92;
-        const skinWeight = isLikelySkinTone(r, g, b, h, saturation, lightness) ? 0.42 : 1;
+        // Prefer the cover's overall atmosphere over isolated high-contrast
+        // details such as hair, skin, text, or a dark logo.
+        const saturationWeight = 0.72 + saturation * 1.18;
+        const chromaWeight = 0.72 + (chroma / 255) * 0.68;
+        const visibleWeight = 0.76 + Math.min(lightness, 1 - lightness) * 1.34;
+        const skinWeight = isLikelySkinTone(r, g, b, h, saturation, lightness) ? 0.16 : 1;
         const weight = alphaWeight
             * saturationWeight
             * chromaWeight
@@ -175,7 +177,7 @@ function dominantColorFromPixels(data, width, height) {
     for (const bin of bins.values()) {
         const avgSaturation = bin.saturation / bin.weight;
         const avgChroma = bin.chroma / bin.weight;
-        const score = bin.weight * (1 + avgSaturation * 1.35 + (avgChroma / 255) * 1.05);
+        const score = bin.weight * (1 + avgSaturation * 0.38 + (avgChroma / 255) * 0.28);
         if (!best || score > best.score) best = { ...bin, score };
     }
 

@@ -37,10 +37,10 @@ const likes = require('./utils/likes');
 const { getDisplay } = require('./utils/display');
 const MUSIC_EMOJIS = require('./utils/musicEmojis');
 const { syncMusicEmojis } = require('./utils/syncEmojis');
-const { getEmbedColor, refreshEmbedColor } = require('./utils/embedColor');
+const { getEmbedColor, resolveEmbedColor, refreshEmbedColor } = require('./utils/embedColor');
 const statusStore = require('./statusStore');
 const { tintAttachmentPayload, warmTintCache } = require('./utils/tintedThumbnail');
-const { buildProgressBarAttachment, normalizeColorNumber, prewarmProgressBarCache } = require('./utils/progressBar');
+const { buildProgressBarAttachment, buildNowPlayingCardAttachment, normalizeColorNumber, prewarmProgressBarCache } = require('./utils/progressBar');
 const { controlEmojiData } = require('./utils/subControlEmojis');
 const { liftDiscordClientLimits } = require('./utils/discordClientTuning');
 const { installPoruUnknownEventGuard } = require('./utils/poruEventGuard');
@@ -1169,7 +1169,7 @@ function buildNowPlayingMetaRow(tokenObj, currentTime, totalTime, refId = 'np', 
     return new ActionRowBuilder().addComponents(...buttons.slice(0, 5));
 }
 
-function buildNowPlayingV2Payload(TrueMusic, tokenObj, player, message, options = {}) {
+async function buildNowPlayingV2Payload(TrueMusic, tokenObj, player, message, options = {}) {
     const track = options.track || player.currentTrack;
     const current = track.info;
     const settings = displaySettings(tokenObj);
@@ -1207,9 +1207,17 @@ function buildNowPlayingV2Payload(TrueMusic, tokenObj, player, message, options 
     );
     const loopMode = player.loop === 'TRACK' ? 'ON' : 'OFF';
     const volume = player.volume || 100;
+    const nowPlayingStatus = options.status || (player.isPaused
+        ? 'PAUSED'
+        : player.isPlaying === false
+            ? 'STOPPED'
+            : 'NOW PLAYING');
     const artworkUrl = trackArtworkUrl(track, TrueMusic, requester);
     const compactPlayLayout = options.compactPlayLayout === true;
-    const embedColor = getEmbedColor(TrueMusic, settings.controlEmojiColor);
+    const embedColor = await resolveEmbedColor(
+        artworkUrl || TrueMusic,
+        settings.controlBarColorEnabled ? settings.controlEmojiColor : null,
+    );
     const subscriptionControlColor = settings.controlEmojiColor
         ? normalizeColorNumber(settings.controlEmojiColor)
         : null;
@@ -1218,8 +1226,8 @@ function buildNowPlayingV2Payload(TrueMusic, tokenObj, player, message, options 
         ? Boolean(settings.controlBarColorEnabled && subscriptionControlColor)
         : options.useEmbedAccent === true;
     const showProgressLabels = options.showProgressLabels === true;
-    const progressColor = subscriptionControlColor
-        || (useEmbedAccent ? accentColor : normalizeColorNumber(options.progressColor || '#9d9ad1'));
+    const progressColor = (settings.controlBarColorEnabled && subscriptionControlColor)
+        || (useEmbedAccent ? accentColor : normalizeColorNumber(options.progressColor || embedColor));
     const showDisabledNowPlayingInfo = compactPlayLayout && options.includeControls && !settings.buttons;
 
     const interactiveRows = options.includeControls && settings.buttons
@@ -1241,6 +1249,7 @@ function buildNowPlayingV2Payload(TrueMusic, tokenObj, player, message, options 
     const section = new SectionBuilder()
         .addTextDisplayComponents(
             new TextDisplayBuilder().setContent([
+                `## ${nowPlayingStatus}`,
                 `### ${titleLine}`,
                 autoPlayLine ? `*${autoPlayLine}*` : null,
             ].filter(Boolean).join('\n')),
@@ -1273,43 +1282,30 @@ function buildNowPlayingV2Payload(TrueMusic, tokenObj, player, message, options 
             player.data._lastProgressBarCache = progress;
         }
 
-        const container = new ContainerBuilder()
-            .addSectionComponents(section)
-            .addMediaGalleryComponents(
-                new MediaGalleryBuilder().addItems(
-                    new MediaGalleryItemBuilder()
-                        .setURL(`attachment://${progress.name}`),
-                ),
-            );
-
-        if (useEmbedAccent) container.setAccentColor(accentColor);
-
-        if (options.showInfoRow === true || showDisabledNowPlayingInfo) {
-            container.addActionRowComponents(buildNowPlayingMetaRow(
-                tokenObj,
-                currentTime,
-                totalTime,
-                'np',
-                track,
-                player,
-                {
-                    platform: options.infoPlatform !== false,
-                    time: showDisabledNowPlayingInfo ? false : options.infoTime !== false,
-                    volume: showDisabledNowPlayingInfo ? true : options.infoVolume === true,
-                    loop: showDisabledNowPlayingInfo ? true : options.infoLoop === true,
-                    requester: requester || null,
-                },
-            ));
-        }
-
-        if (interactiveRows.length) {
-            container.addActionRowComponents(...interactiveRows);
-        }
+        const card = await buildNowPlayingCardAttachment({
+            artworkUrl,
+            title,
+            author,
+            requester: requesterName,
+            status: nowPlayingStatus,
+            platform: current.sourceName || settings.platform,
+            autoPlay: autoPlayLine,
+            loopEnabled: player.loop === 'TRACK',
+            position: currentTime,
+            duration: totalTime,
+            color: progressColor,
+        });
+        const directComponents = [
+            new MediaGalleryBuilder().addItems(
+                new MediaGalleryItemBuilder().setURL(`attachment://${card.name}`),
+            ),
+        ];
+        if (interactiveRows.length) directComponents.push(...interactiveRows);
 
         return {
             flags: MessageFlags.IsComponentsV2,
-            components: [container],
-            files: [{ attachment: progress.attachment, name: progress.name }],
+            components: directComponents,
+            files: [{ attachment: card.attachment, name: card.name }],
             attachments: [],
             allowedMentions: { parse: [] },
         };
@@ -1318,26 +1314,12 @@ function buildNowPlayingV2Payload(TrueMusic, tokenObj, player, message, options 
     const meta = `${loopMode}  ${volume}%  ${requesterName}`;
     const barLine = buildInlineProgressBar(currentTime, totalTime, 22, meta);
 
-    const container = new ContainerBuilder()
-        .addSectionComponents(section)
-        .addTextDisplayComponents(
-            new TextDisplayBuilder().setContent(barLine),
-        );
-    if (useEmbedAccent) container.setAccentColor(accentColor);
-
-    if (interactiveRows.length) {
-        container
-            .addSeparatorComponents(
-                new SeparatorBuilder()
-                    .setDivider(false)
-                    .setSpacing(SeparatorSpacingSize.Small),
-            )
-            .addActionRowComponents(...interactiveRows);
-    }
+    const directComponents = [section, new TextDisplayBuilder().setContent(barLine)];
+    if (interactiveRows.length) directComponents.push(...interactiveRows);
 
     return {
         flags: MessageFlags.IsComponentsV2,
-        components: [container],
+        components: directComponents,
         allowedMentions: { parse: [] },
     };
 }
@@ -1849,7 +1831,7 @@ function scheduleNowPlayingFallback(client, player, track, tokenObj = null, fall
                 compactPlayLayout: true,
                 liked: alreadyLiked,
             };
-            const buildPayload = currentTrack => buildNowPlayingV2Payload(
+            const buildPayload = async currentTrack => buildNowPlayingV2Payload(
                 client,
                 tokenObj,
                 player,
@@ -1882,7 +1864,7 @@ function scheduleNowPlayingFallback(client, player, track, tokenObj = null, fall
             fallbackSendLock = { identity, at: Date.now(), starting: true, fallback: true };
             data.nowPlayingSendLock = fallbackSendLock;
             for (const channel of channels) {
-                const payload = buildPayload(track);
+                const payload = await buildPayload(track);
                 const sent = await channel.send(payload).catch(() => null);
                 if (!sent) continue;
                 rememberTextChannel(player, channel.id);
@@ -1902,7 +1884,7 @@ function scheduleNowPlayingFallback(client, player, track, tokenObj = null, fall
                         return;
                     }
                     try {
-                        await safeEditMessage(sent, buildPayload(player.currentTrack || track));
+                        await safeEditMessage(sent, await buildPayload(player.currentTrack || track));
                     } catch (error) {
                         warnPlayerOnce(player, `fallback-panel-edit:${sent.id}`, `[NowPlaying] fallback panel update failed: ${error?.message || error}`);
                     }
@@ -1925,7 +1907,7 @@ function scheduleNowPlayingFallback(client, player, track, tokenObj = null, fall
                         if (data.nowPlayingMessage?.id !== sent.id || trackIdentity(player.currentTrack) !== identity) return;
                         data.ui.artistTracks = artistTracks;
                         data.ui.artistMenuState = artistTracks.length ? 'ready' : 'empty';
-                        await safeEditMessage(sent, buildPayload(player.currentTrack || track)).catch(() => {});
+                        await safeEditMessage(sent, await buildPayload(player.currentTrack || track)).catch(() => {});
                     });
                 }
                 return;
@@ -2598,6 +2580,7 @@ function finalUiOptionsFor(player, track, options = {}) {
     return {
         track,
         complete: options.complete === true,
+        status: options.status || null,
         positionOverride: Math.max(0, Number(player?.position || player?.data?.lastPosition || 0)),
         durationOverride: Math.max(0, Number(track?.info?.length || 0)),
     };
@@ -3687,6 +3670,35 @@ function syncPlaybackVoiceStatus(client, tokenObj, player) {
     return updatePlaybackVoiceStatus(client, tokenObj, player, track);
 }
 
+async function refreshNowPlayingPanel(player) {
+    const message = player?.data?.nowPlayingMessage;
+    const context = player?.data?.nowPlayingContext;
+    const track = player?.currentTrack || context?.track;
+    if (!message || !context?.client || !track?.info) return false;
+    const tokenObj = (store.get('tokens') || []).find(item => item.token === context.token);
+    if (!tokenObj) return false;
+    const ui = player.data.ui || {};
+    const payload = await buildNowPlayingV2Payload(context.client, tokenObj, player, {
+        author: track.info.requester || context.requester,
+    }, {
+        track,
+        requester: track.info.requester || context.requester,
+        includeControls: true,
+        liked: !!ui.liked,
+        artistTracks: ui.artistTracks || [],
+        selectedFilter: ui.selectedFilter || player.data.activeFilter || 'clear',
+        selectedArtistIndex: ui.selectedArtistIndex ?? null,
+        compactPlayLayout: ui.compactPlayLayout !== false,
+        showProgressLabels: true,
+        showInfoRow: false,
+        useEmbedAccent: false,
+        progressWidth: PLAY_PROGRESS_WIDTH,
+        reuseProgressBar: true,
+    });
+    await safeEditMessage(message, payload).catch(() => {});
+    return true;
+}
+
 async function finalizePlayerUi(player, options = {}) {
     clearProgressInterval(player);
     const msg = player?.data?.nowPlayingMessage;
@@ -3702,7 +3714,7 @@ async function finalizePlayerUi(player, options = {}) {
                 ? totalTime
                 : safeTimes.currentTime;
             const ui = player?.data?.ui || {};
-            const payload = buildNowPlayingV2Payload(client, tokenObj, player, { author: track.info.requester || context.requester }, {
+            const payload = await buildNowPlayingV2Payload(client, tokenObj, player, { author: track.info.requester || context.requester }, {
                 track,
                 requester: track.info.requester || context.requester,
                 includeControls: true,
@@ -3717,6 +3729,7 @@ async function finalizePlayerUi(player, options = {}) {
                 progressWidth: PLAY_PROGRESS_WIDTH,
                 positionOverride: finalPosition,
                 durationOverride: totalTime,
+                status: options.status || null,
             });
             payload.components = disableComponents(payload.components);
             await safeEditMessage(msg, payload).catch(() => {});
@@ -6392,7 +6405,7 @@ module.exports = {
         if (!isSoundCloudAutoPlay) {
             console.warn(`[TrackError] ${data?.type || 'unknown'} ${data?.reason || data?.exception?.message || ''}`.trim());
         }
-        await finalizePlayerUi(player);
+        await finalizePlayerUi(player, { status: 'ERROR' });
         await bumpQueueVersion(player, 'track_error');
         // A decode/source error is not a voice-session failure. Do not replay
         // the same failed track automatically: that creates a second now-playing
@@ -6476,7 +6489,11 @@ module.exports = {
       if (endingIdentity && panelIdentity && endingIdentity !== panelIdentity) {
           if (process.env.DEBUG_NP) console.warn(`[TrackEnd] skipping finalizePlayerUi — panel already moved to ${panelIdentity}`);
       } else {
-          await finalizePlayerUi(player, { complete: naturalEnd, track });
+          await finalizePlayerUi(player, {
+              complete: naturalEnd,
+              track,
+              status: naturalEnd ? 'ENDED' : reason === 'stopped' ? 'STOPPED' : 'SKIPPED',
+          });
       }
       await bumpQueueVersion(player, `track_end:${reason}`);
       // Poru does not always emit queueEnd for a final natural/stopped track.
@@ -6491,7 +6508,10 @@ module.exports = {
 
                     TrueMusic.poru.on("queueEnd", async (player) => {
                       disableIdlePlaybackModesIfAlone(TrueMusic, player, 'queue_end_alone');
-                      await finalizePlayerUi(player, { complete: player?.data?.lastTrackEndNatural === true });
+                      await finalizePlayerUi(player, {
+                          complete: player?.data?.lastTrackEndNatural === true,
+                          status: player?.data?.lastTrackEndNatural === true ? 'ENDED' : 'STOPPED',
+                      });
               await bumpQueueVersion(player, 'queue_end');
               const tokenObj2 = (store.get('tokens') || []).find(t => t.token === token);
               await updatePlaybackVoiceStatus(TrueMusic, tokenObj2, player, null);
@@ -6735,7 +6755,15 @@ module.exports = {
         }
         const trackDuration = Number(track.info?.length || 0);
         if (trackDuration > 0) {
-            const prewarmColor = normalizeColorNumber('#9d9ad1');
+            const prewarmTokenObj = fallbackTokenObj || (store.get('tokens') || []).find(item => item.token === token);
+            const prewarmSettings = displaySettings(prewarmTokenObj);
+            const prewarmArtwork = trackArtworkUrl(track, TrueMusic, track.info?.requester);
+            const prewarmColor = normalizeColorNumber(
+                getEmbedColor(
+                    prewarmArtwork || TrueMusic,
+                    prewarmSettings.controlBarColorEnabled ? prewarmSettings.controlEmojiColor : null,
+                ),
+            );
             player.data._cancelProgressPrewarm = prewarmProgressBarCache({
                 color:         prewarmColor,
                 duration:      trackDuration,
@@ -6825,7 +6853,7 @@ module.exports = {
             liked: alreadyLiked,
         };
 
-        const payload = buildNowPlayingV2Payload(TrueMusic, tokenObj2, player, { author: requester }, {
+        const payload = await buildNowPlayingV2Payload(TrueMusic, tokenObj2, player, { author: requester }, {
             track,
             requester,
             includeControls: true,
@@ -6928,7 +6956,7 @@ module.exports = {
                         const ui3 = player.data.ui || {};
                         ui3.liked = typeof ui3.liked === 'boolean' ? ui3.liked : alreadyLiked3;
                         player.data.ui = ui3;
-                        const payload3 = buildNowPlayingV2Payload(TrueMusic, tokenObj3, player, { author: player.currentTrack?.info?.requester }, {
+                        const payload3 = await buildNowPlayingV2Payload(TrueMusic, tokenObj3, player, { author: player.currentTrack?.info?.requester }, {
                             track: player.currentTrack || track,
                             requester: player.currentTrack?.info?.requester || requester,
                             includeControls: true,
@@ -6959,7 +6987,7 @@ module.exports = {
         const updateArtistSuggestionPanel = async (artistTracks) => {
             if (player.data.nowPlayingMessage?.id !== msg.id || player.currentTrack !== track) return false;
             const currentUi = player.data.ui || {};
-            const payload = buildNowPlayingV2Payload(TrueMusic, tokenObj2, player, { author: requester }, {
+            const payload = await buildNowPlayingV2Payload(TrueMusic, tokenObj2, player, { author: requester }, {
                 track,
                 requester,
                 includeControls: true,
@@ -7307,7 +7335,7 @@ module.exports = {
                 }
 
                                 const stoppedTrack = player.currentTrack;
-                                const finalOptions = finalUiOptionsFor(player, stoppedTrack);
+                                const finalOptions = finalUiOptionsFor(player, stoppedTrack, { status: 'STOPPED' });
                                 cancelPendingPlaybackRestore(token, player);
                                 clearPlaybackState(token, player.guildId);
                                 markStopped();
@@ -7343,7 +7371,7 @@ module.exports = {
 
                 try {
                     const requester = player.currentTrack.info?.requester || message.author;
-                    return await message.channel.send(buildNowPlayingV2Payload(TrueMusic, tokenObj, player, message, {
+                    return await message.channel.send(await buildNowPlayingV2Payload(TrueMusic, tokenObj, player, message, {
                         track: player.currentTrack,
                         requester,
                         includeControls: false,
@@ -7403,11 +7431,13 @@ module.exports = {
                     player.isPaused = false;
                     player.isPlaying = true;
                     runBackground('message resume audio', () => pausePlayerSynced(player, false));
+                    runBackground('message resume panel edit', () => refreshNowPlayingPanel(player));
                     runBackground('message resume reaction', () => reactCustom(message, MUSIC_EMOJIS.skip, '▶️'));
                 } else {
                     player.isPaused = true;
                     player.isPlaying = false;
                     runBackground('message pause audio', () => pausePlayerSynced(player, true));
+                    runBackground('message pause panel edit', () => refreshNowPlayingPanel(player));
                     runBackground('message pause reaction', () => reactCustom(message, MUSIC_EMOJIS.pause, '⏸️'));
                 }
             }
@@ -7557,7 +7587,7 @@ module.exports = {
                         }
 
                         if (player.queue.length === 0) {
-                            const finalOptions = finalUiOptionsFor(player, currentTrack);
+                            const finalOptions = finalUiOptionsFor(player, currentTrack, { status: 'SKIPPED' });
                             const skippedTrack = currentTrack;
                             markStopped();
                             setAutoPlayState(player, false);
@@ -8301,7 +8331,7 @@ module.exports = {
                                 if (!player.currentTrack) return;
                                 ui.liked = liked;
                                 player.data.ui = ui;
-                                const payload = buildNowPlayingV2Payload(TrueMusic, tokenObj, player, { author: interaction.user }, {
+                                const payload = await buildNowPlayingV2Payload(TrueMusic, tokenObj, player, { author: interaction.user }, {
                                     track: player.currentTrack,
                                     requester: player.currentTrack?.info?.requester || interaction.user,
                                     includeControls: true,
@@ -8464,7 +8494,7 @@ module.exports = {
                                 } else if (player.queue.length === 0) {
                                     actionStatusContent = `**ϟ <@${interaction.user.id}> Skipped The Song**`;
                                     actionStatusDeleteAfterMs = 15_000;
-                                    const finalOptions = finalUiOptionsFor(player, currentTrack);
+                                    const finalOptions = finalUiOptionsFor(player, currentTrack, { status: 'SKIPPED' });
                                     markStopped();
                                     setAutoPlayState(player, false);
                                     clearStoppedPlaybackCaches(player);

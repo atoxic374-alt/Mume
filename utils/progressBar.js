@@ -1,6 +1,6 @@
 'use strict';
 
-const { createCanvas, GlobalFonts } = require('@napi-rs/canvas');
+const { createCanvas, GlobalFonts, loadImage } = require('@napi-rs/canvas');
 const path = require('path');
 
 // ── Font registration: try bundled fonts so text always renders ───────────────
@@ -97,6 +97,212 @@ function normalizeColorNumber(input) {
     const hex = raw.startsWith('#') ? raw.slice(1) : raw.replace(/^0x/i, '');
     const parsed = parseInt(hex, 16);
     return Number.isFinite(parsed) ? parsed & 0xFFFFFF : 0x7d8b7f;
+}
+
+function drawPlatformLogo(ctx, platform, x, y, size = 24) {
+    const key = String(platform || '').toLowerCase();
+    ctx.save();
+    if (key.includes('spotify') || key === 'spsearch') {
+        ctx.fillStyle = '#1ed760';
+        ctx.beginPath(); ctx.arc(x + size / 2, y + size / 2, size / 2, 0, Math.PI * 2); ctx.fill();
+        ctx.strokeStyle = '#07150b'; ctx.lineWidth = 2;
+        for (const offset of [7, 12, 17]) { ctx.beginPath(); ctx.arc(x + size / 2, y + offset, size * 0.28, Math.PI * 1.12, Math.PI * 1.88); ctx.stroke(); }
+    } else if (key.includes('soundcloud') || key === 'scsearch') {
+        ctx.fillStyle = '#ff6b2b';
+        ctx.beginPath(); ctx.arc(x + 9, y + 15, 7, 0, Math.PI * 2); ctx.arc(x + 16, y + 10, 9, 0, Math.PI * 2); ctx.arc(x + 22, y + 15, 7, 0, Math.PI * 2); ctx.fill();
+        ctx.fillRect(x + 7, y + 15, 19, 7);
+    } else if (key.includes('apple') || key === 'amsearch') {
+        ctx.fillStyle = '#f2f2f2';
+        ctx.beginPath(); ctx.arc(x + 12, y + 14, 8, 0, Math.PI * 2); ctx.fill();
+        ctx.fillRect(x + 18, y + 5, 3, 11); ctx.beginPath(); ctx.ellipse(x + 22, y + 5, 4, 2.5, -0.45, 0, Math.PI * 2); ctx.fill();
+    } else {
+        ctx.fillStyle = '#ff2020';
+        fillRoundedRect(ctx, x, y + 3, size, size * 0.72, 6);
+        ctx.fillStyle = '#fff';
+        ctx.beginPath(); ctx.moveTo(x + 10, y + 8); ctx.lineTo(x + 10, y + 19); ctx.lineTo(x + 19, y + 13.5); ctx.closePath(); ctx.fill();
+    }
+    ctx.restore();
+}
+
+function drawStateIcon(ctx, type, x, y, color) {
+    ctx.save();
+    ctx.fillStyle = 'rgba(8,9,13,0.64)';
+    ctx.strokeStyle = rgba(color, 0.88);
+    ctx.lineWidth = 1.5;
+    ctx.beginPath(); ctx.arc(x + 13, y + 13, 12, 0, Math.PI * 2); ctx.fill(); ctx.stroke();
+    ctx.fillStyle = rgba(color, 0.98);
+    ctx.font = resolveFont(16, true);
+    ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+    ctx.fillText(type === 'loop' ? '↻' : '▶', x + 13, y + 13);
+    ctx.restore();
+}
+
+async function loadOptionalIcon(url) {
+    if (!url) return null;
+    try { return await loadImage(url); } catch (_) { return null; }
+}
+
+function drawPngIcon(ctx, image, x, y, size = 24) {
+    if (!image) return;
+    ctx.save();
+    ctx.shadowColor = 'rgba(0,0,0,0.38)';
+    ctx.shadowBlur = 8;
+    ctx.drawImage(image, x, y, size, size);
+    ctx.restore();
+}
+
+async function buildNowPlayingCardAttachment({ artworkUrl, title = 'Unknown track', author = 'Unknown artist', requester = '', status = 'NOW PLAYING', platform = 'youtube', autoPlay = '', loopEnabled = false, position = 0, duration = 0, color, width = 1000, height = 320 } = {}) {
+    const canvas = createCanvas(width, height);
+    const ctx = canvas.getContext('2d');
+    ctx.save();
+    roundedRectPath(ctx, 0, 0, width, height, 24);
+    ctx.clip();
+    const accent = colorParts(color);
+    const dark = mixColor(accent, { r: 16, g: 15, b: 24 }, 0.72);
+    let artwork = null;
+    try { if (artworkUrl) artwork = await loadImage(artworkUrl); } catch (_) {}
+    if (artwork) {
+        const scale = Math.max(width / artwork.width, height / artwork.height);
+        const dw = artwork.width * scale * 1.12;
+        const dh = artwork.height * scale * 1.12;
+        ctx.save();
+        ctx.filter = 'blur(18px)';
+        ctx.globalAlpha = 0.78;
+        ctx.drawImage(artwork, (width - dw) / 2, (height - dh) / 2, dw, dh);
+        ctx.restore();
+    } else {
+        ctx.fillStyle = `rgb(${dark.r},${dark.g},${dark.b})`;
+        ctx.fillRect(0, 0, width, height);
+    }
+    const shade = ctx.createLinearGradient(0, 0, width, 0);
+    shade.addColorStop(0, 'rgba(7,9,13,0.62)');
+    shade.addColorStop(0.48, 'rgba(7,9,13,0.52)');
+    shade.addColorStop(1, 'rgba(7,9,13,0.72)');
+    ctx.fillStyle = shade;
+    ctx.fillRect(0, 0, width, height);
+    const colorWash = ctx.createRadialGradient(width * 0.46, height * 0.72, 20, width * 0.46, height * 0.72, width * 0.62);
+    colorWash.addColorStop(0, rgba(accent, 0.22));
+    colorWash.addColorStop(1, rgba(accent, 0));
+    ctx.fillStyle = colorWash;
+    ctx.fillRect(0, 0, width, height);
+    const pad = 28;
+    const coverSize = height - pad * 2;
+    try {
+        if (artworkUrl) {
+            const image = artwork;
+            if (!image) throw new Error('Artwork unavailable');
+            ctx.save();
+            ctx.shadowColor = 'rgba(0,0,0,0.62)';
+            ctx.shadowBlur = 22;
+            ctx.shadowOffsetX = 8;
+            ctx.shadowOffsetY = 12;
+            ctx.fillStyle = 'rgba(8,9,13,0.92)';
+            fillRoundedRect(ctx, pad, pad, coverSize, coverSize, 22);
+            ctx.restore();
+            ctx.save();
+            roundedRectPath(ctx, pad, pad, coverSize, coverSize, 22);
+            ctx.clip();
+            const scale = Math.max(coverSize / image.width, coverSize / image.height);
+            const dw = image.width * scale;
+            const dh = image.height * scale;
+            ctx.drawImage(image, pad + (coverSize - dw) / 2, pad + (coverSize - dh) / 2, dw, dh);
+            ctx.restore();
+            ctx.save();
+            roundedRectPath(ctx, pad + 1, pad + 1, coverSize - 2, coverSize - 2, 21);
+            ctx.strokeStyle = 'rgba(255,255,255,0.42)';
+            ctx.lineWidth = 2;
+            ctx.stroke();
+            ctx.beginPath();
+            ctx.moveTo(pad + 22, pad + coverSize - 3);
+            ctx.lineTo(pad + coverSize - 22, pad + coverSize - 3);
+            ctx.strokeStyle = 'rgba(0,0,0,0.42)';
+            ctx.lineWidth = 3;
+            ctx.stroke();
+            ctx.restore();
+        }
+    } catch (_) {}
+    const platformText = String(platform || '').toLowerCase().includes('spotify') || String(platform || '').toLowerCase() === 'spsearch'
+        ? 'Spotify'
+        : String(platform || '').toLowerCase().includes('soundcloud') || String(platform || '').toLowerCase() === 'scsearch'
+            ? 'SoundCloud'
+            : String(platform || '').toLowerCase().includes('apple') || String(platform || '').toLowerCase() === 'amsearch'
+                ? 'Apple Music'
+                : String(platform || '').toLowerCase().includes('deezer') || String(platform || '').toLowerCase() === 'dzsearch'
+                    ? 'Deezer'
+                    : 'YouTube';
+    const topLabels = [
+        { text: platformText, color: 'rgba(235,237,242,0.62)' },
+        autoPlay ? { text: 'AUTO PLAY', color: rgba(accent, 0.98) } : null,
+        loopEnabled ? { text: 'LOOP', color: rgba(accent, 0.98) } : null,
+    ].filter(Boolean);
+    ctx.font = resolveFont(13, false);
+    ctx.textAlign = 'right';
+    ctx.textBaseline = 'middle';
+    let topX = width - 30;
+    for (let i = topLabels.length - 1; i >= 0; i--) {
+        const item = topLabels[i];
+        ctx.fillStyle = item.color;
+        ctx.fillText(item.text, topX, 27);
+        topX -= ctx.measureText(item.text).width;
+        if (i > 0) {
+            ctx.fillStyle = 'rgba(235,237,242,0.3)';
+            ctx.fillText('  ·  ', topX, 27);
+            topX -= ctx.measureText('  ·  ').width;
+        }
+    }
+    ctx.textAlign = 'left';
+    ctx.textBaseline = 'alphabetic';
+    const x = pad + coverSize + 36;
+    ctx.fillStyle = rgba(accent, 0.95);
+    ctx.beginPath(); ctx.arc(x + 5, 52, 5, 0, Math.PI * 2); ctx.fill();
+    ctx.fillStyle = 'rgba(225,225,232,0.72)';
+    ctx.font = resolveFont(16, false);
+    ctx.fillText(String(status).toUpperCase(), x + 20, 58);
+    ctx.fillStyle = '#f5f5f7';
+    ctx.font = resolveFont(38, true);
+    ctx.fillText(String(title).slice(0, 34), x, 112);
+    ctx.fillStyle = 'rgba(241,241,245,0.86)';
+    ctx.font = resolveFont(24, true);
+    ctx.fillText(String(author).slice(0, 42), x, 150);
+    if (requester) {
+        const label = `Requested by  ${String(requester).slice(0, 28)}`;
+        ctx.font = resolveFont(15, false);
+        const metrics = ctx.measureText(label);
+        ctx.fillStyle = 'rgba(220,220,230,0.18)';
+        fillRoundedRect(ctx, x, 170, metrics.width + 26, 32, 16);
+        ctx.fillStyle = 'rgba(245,245,250,0.82)';
+        ctx.font = resolveFont(15, false);
+        ctx.fillText(label, x + 13, 191);
+    }
+    const waveX = x;
+    const waveW = width - x - 36;
+    const waveY = 253;
+    const ratio = duration > 0 ? clamp(position / duration, 0, 1) : 0;
+    const count = Math.max(48, Math.floor(waveW / 8));
+    const gap = 2.5;
+    const barW = Math.max(2, (waveW - gap * (count - 1)) / count);
+    for (let i = 0; i < count; i++) {
+        const rhythm = 0.3 + 0.7 * (0.5 + 0.5 * Math.sin(i * 0.63 + 0.7));
+        const envelope = 0.72 + 0.28 * Math.pow(Math.sin(i * 0.17 + 1.2), 2);
+        const barH = Math.max(5, Math.round(9 + 27 * rhythm * envelope));
+        const bx = waveX + i * (barW + gap);
+        ctx.fillStyle = i / Math.max(1, count - 1) <= ratio ? rgba(accent, 0.98) : 'rgba(150,150,160,0.55)';
+        fillRoundedRect(ctx, bx, waveY - barH / 2, barW, barH, Math.min(barW / 2, 3));
+    }
+    ctx.fillStyle = '#fff';
+    ctx.beginPath(); ctx.arc(waveX + waveW * ratio, waveY, 8, 0, Math.PI * 2); ctx.fill();
+    ctx.fillStyle = 'rgba(220,222,230,0.8)';
+    ctx.font = resolveFont(15, false);
+    ctx.fillText(_shortDuration(position), waveX, 291);
+    ctx.textAlign = 'right';
+    ctx.fillText(_shortDuration(duration), waveX + waveW, 291);
+    ctx.textAlign = 'left';
+    ctx.restore();
+    roundedRectPath(ctx, 1, 1, width - 2, height - 2, 23);
+    ctx.strokeStyle = 'rgba(235,238,245,0.28)';
+    ctx.lineWidth = 2;
+    ctx.stroke();
+    return { attachment: canvas.toBuffer('image/png'), name: 'now-playing-card.png' };
 }
 
 function colorParts(input) {
@@ -288,19 +494,27 @@ function buildProgressBarAttachment({ position = 0, duration = 0, color, current
         const railEnd = W - (totW > 0 ? totW + GUTTER * 2 : GUTTER);
         const railW  = Math.max(20, railEnd - railX);
         const railY  = Math.round((H - RAIL_H) / 2);
-        const railR  = RAIL_H / 2;
         const fillW  = Math.max(0, Math.min(railW, railW * ratio));
         const knobX  = Math.max(railX + KNOB_R, Math.min(railX + fillW, railEnd - KNOB_R));
         const knobY  = railY + RAIL_H / 2;
 
-        // ── 1. Rail background ───────────────────────────────────────────────────
-        cx.fillStyle = 'rgba(70,73,80,0.88)';
-        fillRoundedRect(cx, railX, railY, railW, RAIL_H, railR);
-
-        // ── 2. Filled portion ────────────────────────────────────────────────────
-        if (fillW > 1) {
-            cx.fillStyle = rgba(base, 0.97);
-            fillRoundedRect(cx, railX, railY, fillW, RAIL_H, railR);
+        // ── 1. Voice-note waveform ───────────────────────────────────────────────
+        // The bars deliberately use a deterministic rhythm, so the same track
+        // position edits cleanly without the waveform jumping between renders.
+        const barCount = Math.max(36, Math.floor(railW / 8));
+        const barGap = Math.max(2, railW / barCount * 0.32);
+        const barWidth = Math.max(2, railW / barCount - barGap);
+        const centerY = H / 2;
+        for (let i = 0; i < barCount; i++) {
+            const t = barCount <= 1 ? 0 : i / (barCount - 1);
+            const rhythm = 0.28 + 0.72 * (0.5 + 0.5 * Math.sin(i * 0.63 + 0.7));
+            const envelope = 0.72 + 0.28 * Math.pow(Math.sin(i * 0.17 + 1.2), 2);
+            const barHeight = Math.max(4, Math.round((8 + 28 * rhythm * envelope) * (H / 52)));
+            const x = railX + i * (barWidth + barGap);
+            const y = centerY - barHeight / 2;
+            const played = t <= ratio;
+            cx.fillStyle = played ? rgba(base, 0.98) : 'rgba(130,133,143,0.58)';
+            fillRoundedRect(cx, x, y, barWidth, barHeight, Math.min(barWidth / 2, 3));
         }
 
         // ── 3. Knob ──────────────────────────────────────────────────────────────
@@ -456,6 +670,7 @@ function prewarmProgressBarCache({ color, duration, width = 800, height = 52, va
 
 module.exports = {
     buildProgressBarAttachment,
+    buildNowPlayingCardAttachment,
     normalizeColorNumber,
     prewarmProgressBarCache,
 };
