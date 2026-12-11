@@ -74,6 +74,33 @@ const PROGRESS_CACHE_MAX_BYTES = 24 * 1024 * 1024;
 const PROGRESS_CACHE_TTL_MS = 4 * 60 * 60 * 1000; // 4h — covers pre-warmed entries for long tracks
 const progressCache = new Map();
 let progressCacheBytes = 0;
+const ARTWORK_CACHE_MAX_ENTRIES = 64;
+const artworkCache = new Map();
+const artworkPending = new Map();
+
+async function loadCachedArtwork(url) {
+    if (!url) return null;
+    const key = String(url);
+    const cached = artworkCache.get(key);
+    if (cached) return cached;
+    if (artworkPending.has(key)) return artworkPending.get(key);
+    const task = loadImage(key)
+        .then(image => {
+            artworkCache.set(key, image);
+            while (artworkCache.size > ARTWORK_CACHE_MAX_ENTRIES) {
+                artworkCache.delete(artworkCache.keys().next().value);
+            }
+            return image;
+        })
+        .catch(() => null)
+        .finally(() => artworkPending.delete(key));
+    artworkPending.set(key, task);
+    return task;
+}
+
+function preloadNowPlayingArtwork(url) {
+    return loadCachedArtwork(url);
+}
 
 // ── مطابق لـ shortDuration في music.js لتجنب الاعتماد المتقاطع ──────────────
 function _shortDuration(ms) {
@@ -151,6 +178,15 @@ function drawPngIcon(ctx, image, x, y, size = 24) {
     ctx.restore();
 }
 
+function fitText(ctx, value, maxWidth) {
+    const text = String(value || '');
+    if (ctx.measureText(text).width <= maxWidth) return text;
+    const ellipsis = '…';
+    let end = text.length;
+    while (end > 1 && ctx.measureText(`${text.slice(0, end)}${ellipsis}`).width > maxWidth) end--;
+    return `${text.slice(0, end)}${ellipsis}`;
+}
+
 async function buildNowPlayingCardAttachment({ artworkUrl, title = 'Unknown track', author = 'Unknown artist', requester = '', status = 'NOW PLAYING', platform = 'youtube', autoPlay = '', loopEnabled = false, position = 0, duration = 0, color, width = 1000, height = 320 } = {}) {
     const canvas = createCanvas(width, height);
     const ctx = canvas.getContext('2d');
@@ -160,7 +196,7 @@ async function buildNowPlayingCardAttachment({ artworkUrl, title = 'Unknown trac
     const accent = colorParts(color);
     const dark = mixColor(accent, { r: 16, g: 15, b: 24 }, 0.72);
     let artwork = null;
-    try { if (artworkUrl) artwork = await loadImage(artworkUrl); } catch (_) {}
+    try { if (artworkUrl) artwork = await loadCachedArtwork(artworkUrl); } catch (_) {}
     if (artwork) {
         const scale = Math.max(width / artwork.width, height / artwork.height);
         const dw = artwork.width * scale * 1.12;
@@ -186,7 +222,7 @@ async function buildNowPlayingCardAttachment({ artworkUrl, title = 'Unknown trac
     ctx.fillStyle = colorWash;
     ctx.fillRect(0, 0, width, height);
     const pad = 28;
-    const coverSize = height - pad * 2;
+    const coverSize = Math.min(240, height - pad * 2);
     try {
         if (artworkUrl) {
             const image = artwork;
@@ -235,7 +271,7 @@ async function buildNowPlayingCardAttachment({ artworkUrl, title = 'Unknown trac
         autoPlay ? { text: 'AUTO PLAY', color: rgba(accent, 0.98) } : null,
         loopEnabled ? { text: 'LOOP', color: rgba(accent, 0.98) } : null,
     ].filter(Boolean);
-    ctx.font = resolveFont(13, false);
+    ctx.font = resolveFont(12, false);
     ctx.textAlign = 'right';
     ctx.textBaseline = 'middle';
     let topX = width - 30;
@@ -256,27 +292,27 @@ async function buildNowPlayingCardAttachment({ artworkUrl, title = 'Unknown trac
     ctx.fillStyle = rgba(accent, 0.95);
     ctx.beginPath(); ctx.arc(x + 5, 52, 5, 0, Math.PI * 2); ctx.fill();
     ctx.fillStyle = 'rgba(225,225,232,0.72)';
-    ctx.font = resolveFont(16, false);
-    ctx.fillText(String(status).toUpperCase(), x + 20, 58);
+    ctx.font = resolveFont(14, false);
+    ctx.fillText(String(status).toUpperCase(), x + 20, 56);
     ctx.fillStyle = '#f5f5f7';
-    ctx.font = resolveFont(38, true);
-    ctx.fillText(String(title).slice(0, 34), x, 112);
+    ctx.font = resolveFont(32, true);
+    ctx.fillText(fitText(ctx, title, width - x - 34), x, 104);
     ctx.fillStyle = 'rgba(241,241,245,0.86)';
-    ctx.font = resolveFont(24, true);
-    ctx.fillText(String(author).slice(0, 42), x, 150);
+    ctx.font = resolveFont(20, true);
+    ctx.fillText(fitText(ctx, author, width - x - 34), x, 135);
     if (requester) {
         const label = `Requested by  ${String(requester).slice(0, 28)}`;
-        ctx.font = resolveFont(15, false);
+        ctx.font = resolveFont(14, false);
         const metrics = ctx.measureText(label);
         ctx.fillStyle = 'rgba(220,220,230,0.18)';
-        fillRoundedRect(ctx, x, 170, metrics.width + 26, 32, 16);
+        fillRoundedRect(ctx, x, 151, metrics.width + 24, 29, 14);
         ctx.fillStyle = 'rgba(245,245,250,0.82)';
-        ctx.font = resolveFont(15, false);
-        ctx.fillText(label, x + 13, 191);
+        ctx.font = resolveFont(14, false);
+        ctx.fillText(label, x + 12, 170);
     }
     const waveX = x;
     const waveW = width - x - 36;
-    const waveY = 253;
+    const waveY = 238;
     const ratio = duration > 0 ? clamp(position / duration, 0, 1) : 0;
     const count = Math.max(48, Math.floor(waveW / 8));
     const gap = 2.5;
@@ -292,10 +328,10 @@ async function buildNowPlayingCardAttachment({ artworkUrl, title = 'Unknown trac
     ctx.fillStyle = '#fff';
     ctx.beginPath(); ctx.arc(waveX + waveW * ratio, waveY, 8, 0, Math.PI * 2); ctx.fill();
     ctx.fillStyle = 'rgba(220,222,230,0.8)';
-    ctx.font = resolveFont(15, false);
-    ctx.fillText(_shortDuration(position), waveX, 291);
+    ctx.font = resolveFont(13, false);
+    ctx.fillText(_shortDuration(position), waveX, 276);
     ctx.textAlign = 'right';
-    ctx.fillText(_shortDuration(duration), waveX + waveW, 291);
+    ctx.fillText(_shortDuration(duration), waveX + waveW, 276);
     ctx.textAlign = 'left';
     ctx.restore();
     roundedRectPath(ctx, 1, 1, width - 2, height - 2, 23);
@@ -672,5 +708,6 @@ module.exports = {
     buildProgressBarAttachment,
     buildNowPlayingCardAttachment,
     normalizeColorNumber,
+    preloadNowPlayingArtwork,
     prewarmProgressBarCache,
 };

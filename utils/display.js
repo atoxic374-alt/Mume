@@ -14,6 +14,7 @@ function getDisplay(code) {
         voiceStatusEmoji: '🎵',
         controlEmojiColor: null,
         controlBarColorEnabled: false,
+        nowPlayingStyle: 'legacy',
         ...(data[code] || {}),
     };
 }

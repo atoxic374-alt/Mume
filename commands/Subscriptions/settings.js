@@ -15,7 +15,7 @@ const {
     MessageFlags
 } = require('discord.js');
 const { owners, TwitchUrl } = require('../../config');
-const { runningBots, botLastActivity, restorePoruNodes, runsys } = require('../../music');
+const { runningBots, botLastActivity, restorePoruNodes, runsys, refreshNowPlayingPanel } = require('../../music');
 const { getDisplay, setDisplay } = require('../../utils/display');
 const store = require('../../utils/store');
 const { check } = require('../../utils/rateLimit');
@@ -2460,7 +2460,7 @@ module.exports = {
                             const display = getDisplay(selectedCode);
                             const embed = new EmbedBuilder()
                                 .setTitle(`Display Settings — ${selectedCode}`)
-                                .setDescription(`فعّل أو عطّل عناصر التشغيل التي تظهر للمستخدمين.\nلون إيموجيات التحكم الحالي: \`${display.controlEmojiColor || 'غير محدد'}\``)
+                                .setDescription(`فعّل أو عطّل عناصر التشغيل التي تظهر للمستخدمين.\nنمط Now Playing الحالي: \`${display.nowPlayingStyle === 'legacy' ? 'Legacy' : 'Canvas'}\`\nلون إيموجيات التحكم الحالي: \`${display.controlEmojiColor || 'غير محدد'}\``)
                                 .setColor(getEmbedColor(client));
                     embeds.push(embed);
 
@@ -2471,8 +2471,9 @@ module.exports = {
                                             .setStyle(display.buttons ? ButtonStyle.Success : ButtonStyle.Danger), SETTINGS_EMOJI.toggleButtons),
                                         setSettingsEmoji(client, new ButtonBuilder()
                                             .setCustomId(`stg_${mid}_toggle_embeds`)
-                                            .setLabel(`Embeds: ${display.embeds ? 'ON' : 'OFF'}`)
-                                            .setStyle(display.embeds ? ButtonStyle.Success : ButtonStyle.Danger), SETTINGS_EMOJI.toggleEmbeds),
+                                            .setLabel(display.nowPlayingStyle === 'canvas' ? 'Embeds: N/A' : `Embeds: ${display.embeds ? 'ON' : 'OFF'}`)
+                                            .setStyle(display.nowPlayingStyle === 'canvas' ? ButtonStyle.Secondary : (display.embeds ? ButtonStyle.Success : ButtonStyle.Danger))
+                                            .setDisabled(display.nowPlayingStyle === 'canvas'), SETTINGS_EMOJI.toggleEmbeds),
                                         setSettingsEmoji(client, new ButtonBuilder()
                                             .setCustomId(`stg_${mid}_control_emojis`)
                                             .setLabel('Color Control Emojis')
@@ -2484,6 +2485,16 @@ module.exports = {
                                 new ButtonBuilder().setCustomId(`stg_${mid}_back_to_main`).setLabel('Back').setEmoji(MUSIC_EMOJIS.pagePrev).setStyle(ButtonStyle.Secondary)
                             );
                     components.push(row);
+                    components.push(new ActionRowBuilder().addComponents(
+                        new ButtonBuilder()
+                            .setCustomId(`stg_${mid}_now_playing_canvas`)
+                            .setLabel('Now Playing: Canvas')
+                            .setStyle(display.nowPlayingStyle === 'canvas' ? ButtonStyle.Primary : ButtonStyle.Secondary),
+                        new ButtonBuilder()
+                            .setCustomId(`stg_${mid}_now_playing_legacy`)
+                            .setLabel('Now Playing: Legacy')
+                            .setStyle(display.nowPlayingStyle === 'legacy' ? ButtonStyle.Primary : ButtonStyle.Secondary),
+                    ));
                 }
                 else if (currentPanel === 'PLATFORM') {
                     const display = getDisplay(selectedCode);
@@ -2765,12 +2776,25 @@ module.exports = {
             }
             if (i.customId === `stg_${mid}_toggle_embeds`) {
                 const cur = getDisplay(selectedCode);
+                if (cur.nowPlayingStyle === 'canvas') return updatePanel(i);
                 const newVal = !cur.embeds;
                 setDisplay(selectedCode, { embeds: newVal });
                 // Apply to tokens for consistency
                 tokens = store.get('tokens') || [];
                 tokens.forEach(t => { if (t.code === selectedCode) t.embeds = newVal ? 'on' : 'off'; });
                 store.set('tokens', tokens);
+                return updatePanel(i);
+            }
+
+            if (i.customId === `stg_${mid}_now_playing_canvas` || i.customId === `stg_${mid}_now_playing_legacy`) {
+                const style = i.customId.endsWith('_legacy') ? 'legacy' : 'canvas';
+                setDisplay(selectedCode, { nowPlayingStyle: style });
+                for (const token of getSelectedTokens({ code: selectedCode })) {
+                    const bot = runningBots.get(token.token);
+                    for (const player of bot?.poru?.players?.values?.() || []) {
+                        refreshNowPlayingPanel?.(player).catch(() => {});
+                    }
+                }
                 return updatePanel(i);
             }
 

@@ -40,7 +40,7 @@ const { syncMusicEmojis } = require('./utils/syncEmojis');
 const { getEmbedColor, resolveEmbedColor, refreshEmbedColor } = require('./utils/embedColor');
 const statusStore = require('./statusStore');
 const { tintAttachmentPayload, warmTintCache } = require('./utils/tintedThumbnail');
-const { buildProgressBarAttachment, buildNowPlayingCardAttachment, normalizeColorNumber, prewarmProgressBarCache } = require('./utils/progressBar');
+const { buildProgressBarAttachment, buildNowPlayingCardAttachment, normalizeColorNumber, prewarmProgressBarCache, preloadNowPlayingArtwork } = require('./utils/progressBar');
 const { controlEmojiData } = require('./utils/subControlEmojis');
 const { liftDiscordClientLimits } = require('./utils/discordClientTuning');
 const { installPoruUnknownEventGuard } = require('./utils/poruEventGuard');
@@ -719,6 +719,7 @@ function displaySettings(tokenObj) {
         voiceStatusEmoji: tokenObj?.voiceStatusEmoji || saved.voiceStatusEmoji || '🎵',
         controlEmojis: tokenObj?.controlEmojis || saved.controlEmojis || {},
         controlEmojiColor: tokenObj?.controlEmojiColor || (saved.controlEmojiColor === 'S' ? null : saved.controlEmojiColor) || null,
+        nowPlayingStyle: tokenObj?.nowPlayingStyle === 'canvas' || saved.nowPlayingStyle === 'canvas' ? 'canvas' : 'legacy',
         controlBarColorEnabled: tokenObj?.controlBarColorEnabled === 'on'
             ? true
             : tokenObj?.controlBarColorEnabled === 'off'
@@ -1173,7 +1174,7 @@ async function buildNowPlayingV2Payload(TrueMusic, tokenObj, player, message, op
     const track = options.track || player.currentTrack;
     const current = track.info;
     const settings = displaySettings(tokenObj);
-    if (!settings.embeds) {
+    if (settings.nowPlayingStyle === 'legacy' && !settings.embeds) {
         // Always return an IS_COMPONENTS_V2 payload so edits stay compatible
         // (returning a content-based payload would break editing a V2 message)
         const _title = cleanInlineText(current.title, 'Unknown', 96);
@@ -1214,10 +1215,12 @@ async function buildNowPlayingV2Payload(TrueMusic, tokenObj, player, message, op
             : 'NOW PLAYING');
     const artworkUrl = trackArtworkUrl(track, TrueMusic, requester);
     const compactPlayLayout = options.compactPlayLayout === true;
-    const embedColor = await resolveEmbedColor(
-        artworkUrl || TrueMusic,
-        settings.controlBarColorEnabled ? settings.controlEmojiColor : null,
-    );
+    const embedColor = settings.nowPlayingStyle === 'legacy'
+        ? getEmbedColor(TrueMusic, settings.controlEmojiColor)
+        : await resolveEmbedColor(
+            artworkUrl || TrueMusic,
+            settings.controlBarColorEnabled ? settings.controlEmojiColor : null,
+        );
     const subscriptionControlColor = settings.controlEmojiColor
         ? normalizeColorNumber(settings.controlEmojiColor)
         : null;
@@ -1259,7 +1262,7 @@ async function buildNowPlayingV2Payload(TrueMusic, tokenObj, player, message, op
         section.setThumbnailAccessory(new ThumbnailBuilder().setURL(artworkUrl).setDescription('\u200b'));
     }
 
-    if (compactPlayLayout) {
+    if (compactPlayLayout && settings.nowPlayingStyle !== 'legacy') {
         // ── Button-press fast path: reuse the last rendered progress bar ──────────
         // Canvas image generation is synchronous and CPU-heavy; running it on every
         // button click blocks the Node.js event loop for ALL bots in the process.
@@ -1282,19 +1285,42 @@ async function buildNowPlayingV2Payload(TrueMusic, tokenObj, player, message, op
             player.data._lastProgressBarCache = progress;
         }
 
-        const card = await buildNowPlayingCardAttachment({
-            artworkUrl,
-            title,
-            author,
-            requester: requesterName,
-            status: nowPlayingStatus,
-            platform: current.sourceName || settings.platform,
-            autoPlay: autoPlayLine,
-            loopEnabled: player.loop === 'TRACK',
-            position: currentTime,
-            duration: totalTime,
-            color: progressColor,
-        });
+        const prewarmedCard = player?.data?._nowPlayingCanvasPrewarm;
+        const canUsePrewarmedCard = prewarmedCard
+            && prewarmedCard.identity === trackIdentity(track)
+            && currentTime <= 1500
+            && nowPlayingStatus === 'NOW PLAYING';
+        let card = canUsePrewarmedCard
+            ? await prewarmedCard.promise
+            : await buildNowPlayingCardAttachment({
+                artworkUrl,
+                title,
+                author,
+                requester: requesterName,
+                status: nowPlayingStatus,
+                platform: current.sourceName || settings.platform,
+                autoPlay: autoPlayLine,
+                loopEnabled: player.loop === 'TRACK',
+                position: currentTime,
+                duration: totalTime,
+                color: progressColor,
+            });
+        if (!card) {
+            card = await buildNowPlayingCardAttachment({
+                artworkUrl,
+                title,
+                author,
+                requester: requesterName,
+                status: nowPlayingStatus,
+                platform: current.sourceName || settings.platform,
+                autoPlay: autoPlayLine,
+                loopEnabled: player.loop === 'TRACK',
+                position: currentTime,
+                duration: totalTime,
+                color: progressColor,
+            });
+        }
+        if (canUsePrewarmedCard) delete player.data._nowPlayingCanvasPrewarm;
         const directComponents = [
             new MediaGalleryBuilder().addItems(
                 new MediaGalleryItemBuilder().setURL(`attachment://${card.name}`),
@@ -1311,15 +1337,75 @@ async function buildNowPlayingV2Payload(TrueMusic, tokenObj, player, message, op
         };
     }
 
+    if (settings.nowPlayingStyle === 'legacy' && compactPlayLayout) {
+        const cachedBar = options.reuseProgressBar ? player?.data?._lastProgressBarCache : null;
+        const progress = cachedBar || buildProgressBarAttachment({
+            position: currentTime,
+            duration: totalTime,
+            color: progressColor,
+            currentLabel: shortDuration(currentTime),
+            durationLabel: shortDuration(totalTime),
+            width: options.progressWidth || 800,
+            height: 52,
+            variant: 'discordCompact',
+        });
+        if (player?.data && progress?.attachment) player.data._lastProgressBarCache = progress;
+
+        const container = new ContainerBuilder()
+            .addSectionComponents(section)
+            .addMediaGalleryComponents(
+                new MediaGalleryBuilder().addItems(
+                    new MediaGalleryItemBuilder().setURL(`attachment://${progress.name}`),
+                ),
+            );
+        if (useEmbedAccent) container.setAccentColor(accentColor);
+        if (options.showInfoRow === true || showDisabledNowPlayingInfo) {
+            container.addActionRowComponents(buildNowPlayingMetaRow(
+                tokenObj,
+                currentTime,
+                totalTime,
+                'np',
+                track,
+                player,
+                {
+                    platform: options.infoPlatform !== false,
+                    time: showDisabledNowPlayingInfo ? false : options.infoTime !== false,
+                    volume: showDisabledNowPlayingInfo ? true : options.infoVolume === true,
+                    loop: showDisabledNowPlayingInfo ? true : options.infoLoop === true,
+                    requester: requester || null,
+                },
+            ));
+        }
+        if (interactiveRows.length) container.addActionRowComponents(...interactiveRows);
+        return {
+            flags: MessageFlags.IsComponentsV2,
+            components: [container],
+            files: [{ attachment: progress.attachment, name: progress.name }],
+            attachments: [],
+            allowedMentions: { parse: [] },
+        };
+    }
+
     const meta = `${loopMode}  ${volume}%  ${requesterName}`;
     const barLine = buildInlineProgressBar(currentTime, totalTime, 22, meta);
 
-    const directComponents = [section, new TextDisplayBuilder().setContent(barLine)];
-    if (interactiveRows.length) directComponents.push(...interactiveRows);
+    const container = new ContainerBuilder()
+        .addSectionComponents(section)
+        .addTextDisplayComponents(new TextDisplayBuilder().setContent(barLine));
+    if (useEmbedAccent) container.setAccentColor(accentColor);
+    if (interactiveRows.length) {
+        container
+            .addSeparatorComponents(
+                new SeparatorBuilder()
+                    .setDivider(false)
+                    .setSpacing(SeparatorSpacingSize.Small),
+            )
+            .addActionRowComponents(...interactiveRows);
+    }
 
     return {
         flags: MessageFlags.IsComponentsV2,
-        components: directComponents,
+        components: [container],
         allowedMentions: { parse: [] },
     };
 }
@@ -3755,6 +3841,7 @@ async function finalizePlayerUi(player, options = {}) {
 }
 
 module.exports = {
+    refreshNowPlayingPanel,
     runsys: async function runBotSystem(token, idbot) {
         if (runningBots.has(token)) {
             return;
@@ -6758,6 +6845,32 @@ module.exports = {
             const prewarmTokenObj = fallbackTokenObj || (store.get('tokens') || []).find(item => item.token === token);
             const prewarmSettings = displaySettings(prewarmTokenObj);
             const prewarmArtwork = trackArtworkUrl(track, TrueMusic, track.info?.requester);
+            if (prewarmSettings.nowPlayingStyle === 'canvas' && prewarmArtwork) {
+                const artworkReady = preloadNowPlayingArtwork(prewarmArtwork);
+                const colorReady = resolveEmbedColor(
+                    prewarmArtwork,
+                    prewarmSettings.controlBarColorEnabled ? prewarmSettings.controlEmojiColor : null,
+                );
+                const firstCardPromise = Promise.all([artworkReady, colorReady])
+                    .then(([, resolvedColor]) => buildNowPlayingCardAttachment({
+                        artworkUrl: prewarmArtwork,
+                        title: cleanInlineText(track.info?.title, 'Unknown track', 96),
+                        author: cleanInlineText(track.info?.author, 'Unknown artist', 72),
+                        requester: cleanInlineText(track.info?.requester, '', 64),
+                        status: 'NOW PLAYING',
+                        platform: track.info?.sourceName || prewarmSettings.platform,
+                        autoPlay: autoPlayNowPlayingLine(track.info, TrueMusic),
+                        loopEnabled: player.loop === 'TRACK',
+                        position: 0,
+                        duration: trackDuration,
+                        color: normalizeColorNumber(resolvedColor),
+                    }))
+                    .catch(() => null);
+                player.data._nowPlayingCanvasPrewarm = {
+                    identity,
+                    promise: firstCardPromise,
+                };
+            }
             const prewarmColor = normalizeColorNumber(
                 getEmbedColor(
                     prewarmArtwork || TrueMusic,
