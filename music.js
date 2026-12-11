@@ -1174,7 +1174,7 @@ async function buildNowPlayingV2Payload(TrueMusic, tokenObj, player, message, op
     const track = options.track || player.currentTrack;
     const current = track.info;
     const settings = displaySettings(tokenObj);
-    if (settings.nowPlayingStyle === 'legacy' && !settings.embeds) {
+    if (settings.nowPlayingStyle !== 'canvas' && !settings.embeds) {
         // Always return an IS_COMPONENTS_V2 payload so edits stay compatible
         // (returning a content-based payload would break editing a V2 message)
         const _title = cleanInlineText(current.title, 'Unknown', 96);
@@ -1262,7 +1262,7 @@ async function buildNowPlayingV2Payload(TrueMusic, tokenObj, player, message, op
         section.setThumbnailAccessory(new ThumbnailBuilder().setURL(artworkUrl).setDescription('\u200b'));
     }
 
-    if (compactPlayLayout && settings.nowPlayingStyle !== 'legacy') {
+    if (compactPlayLayout && settings.nowPlayingStyle === 'canvas') {
         // ── Button-press fast path: reuse the last rendered progress bar ──────────
         // Canvas image generation is synchronous and CPU-heavy; running it on every
         // button click blocks the Node.js event loop for ALL bots in the process.
@@ -1337,7 +1337,7 @@ async function buildNowPlayingV2Payload(TrueMusic, tokenObj, player, message, op
         };
     }
 
-    if (settings.nowPlayingStyle === 'legacy' && compactPlayLayout) {
+    if (compactPlayLayout) {
         const cachedBar = options.reuseProgressBar ? player?.data?._lastProgressBarCache : null;
         const progress = cachedBar || buildProgressBarAttachment({
             position: currentTime,
@@ -1350,36 +1350,15 @@ async function buildNowPlayingV2Payload(TrueMusic, tokenObj, player, message, op
             variant: 'discordCompact',
         });
         if (player?.data && progress?.attachment) player.data._lastProgressBarCache = progress;
-
-        const container = new ContainerBuilder()
-            .addSectionComponents(section)
-            .addMediaGalleryComponents(
-                new MediaGalleryBuilder().addItems(
-                    new MediaGalleryItemBuilder().setURL(`attachment://${progress.name}`),
-                ),
-            );
-        if (useEmbedAccent) container.setAccentColor(accentColor);
-        if (options.showInfoRow === true || showDisabledNowPlayingInfo) {
-            container.addActionRowComponents(buildNowPlayingMetaRow(
-                tokenObj,
-                currentTime,
-                totalTime,
-                'np',
-                track,
-                player,
-                {
-                    platform: options.infoPlatform !== false,
-                    time: showDisabledNowPlayingInfo ? false : options.infoTime !== false,
-                    volume: showDisabledNowPlayingInfo ? true : options.infoVolume === true,
-                    loop: showDisabledNowPlayingInfo ? true : options.infoLoop === true,
-                    requester: requester || null,
-                },
-            ));
-        }
-        if (interactiveRows.length) container.addActionRowComponents(...interactiveRows);
+        const legacyComponents = [
+            new MediaGalleryBuilder().addItems(
+                new MediaGalleryItemBuilder().setURL(`attachment://${progress.name}`),
+            ),
+        ];
+        if (interactiveRows.length) legacyComponents.push(...interactiveRows);
         return {
             flags: MessageFlags.IsComponentsV2,
-            components: [container],
+            components: legacyComponents,
             files: [{ attachment: progress.attachment, name: progress.name }],
             attachments: [],
             allowedMentions: { parse: [] },
@@ -1389,23 +1368,12 @@ async function buildNowPlayingV2Payload(TrueMusic, tokenObj, player, message, op
     const meta = `${loopMode}  ${volume}%  ${requesterName}`;
     const barLine = buildInlineProgressBar(currentTime, totalTime, 22, meta);
 
-    const container = new ContainerBuilder()
-        .addSectionComponents(section)
-        .addTextDisplayComponents(new TextDisplayBuilder().setContent(barLine));
-    if (useEmbedAccent) container.setAccentColor(accentColor);
-    if (interactiveRows.length) {
-        container
-            .addSeparatorComponents(
-                new SeparatorBuilder()
-                    .setDivider(false)
-                    .setSpacing(SeparatorSpacingSize.Small),
-            )
-            .addActionRowComponents(...interactiveRows);
-    }
+    const directComponents = [section, new TextDisplayBuilder().setContent(barLine)];
+    if (interactiveRows.length) directComponents.push(...interactiveRows);
 
     return {
         flags: MessageFlags.IsComponentsV2,
-        components: [container],
+        components: directComponents,
         allowedMentions: { parse: [] },
     };
 }
