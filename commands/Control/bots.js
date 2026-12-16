@@ -34,7 +34,7 @@ module.exports = {
     async execute(client, message, args) {
         if (!message.guild || !message.member) return;
 
-        const usage = `الاستخدام: \`${client.prefix || '!'}bots <منشن/ID الفئة> <عدد القنوات>\`\nمثال: \`${client.prefix || '!'}bots 123456789012345678 20\``;
+        const usage = `الاستخدام: \`${client.prefix || '!'}bots <كاتوقري ID أو منشن> <عدد الرومات>\`\nمثال: \`${client.prefix || '!'}bots 123456789012345678 20\``;
         if (!(owners || []).map(String).includes(String(message.author.id))) {
             return message.reply('❌ هذا الأمر متاح لأونرات البوت فقط.').catch(() => {});
         }
@@ -55,7 +55,7 @@ module.exports = {
 
         const category = await message.guild.channels.fetch(categoryId).catch(() => null);
         if (!category || category.type !== ChannelType.GuildCategory) {
-            return message.reply('❌ لم أجد فئة صالحة بهذا المنشن أو الـ ID.').catch(() => {});
+            return message.reply('❌ لم أجد كاتوقري صالحة بهذا المنشن أو الـ ID.').catch(() => {});
         }
 
         const children = await message.guild.channels.fetch().catch(() => message.guild.channels.cache);
@@ -65,7 +65,7 @@ module.exports = {
             .slice(0, roomCount);
 
         if (!voiceChannels.length) {
-            return message.reply(`لا توجد قنوات صوتية داخل فئة **${category.name}**.`).catch(() => {});
+            return message.reply(`لا توجد رومات صوتية داخل الكاتوقري **${category.name}**.`).catch(() => {});
         }
 
         const scannedIds = new Set(voiceChannels.map(channel => channel.id));
@@ -90,21 +90,21 @@ module.exports = {
         const botSummary = targets.length
             ? clipped(targets.slice(0, 15).map(member => `• ${member.user.tag || member.user.username} (<@${member.id}>)`).join('\n'), 900)
                 + (targets.length > 15 ? `\n… و${targets.length - 15} بوتًا آخر.` : '')
-            : 'لم يتم العثور على بوتات قابلة للطرد في القنوات المحددة.';
+            : 'لم يتم العثور على بوتات قابلة للطرد في الرومات المحددة.';
 
         const embed = new EmbedBuilder()
             .setColor(getEmbedColor(client))
-            .setTitle('معاينة طرد البوتات')
+            .setTitle('Bot Kick Preview')
             .setDescription([
-                `**الفئة:** <#${category.id}>`,
-                `**القنوات المفحوصة:** ${voiceChannels.length} من أصل ${roomCount} مطلوبة`,
-                `**البوتات القابلة للطرد:** ${targets.length}`,
-                notKickable ? `**تعذر طردها بسبب ترتيب الصلاحيات:** ${notKickable}` : null,
+                `**Category:** <#${category.id}>`,
+                `**Rooms scanned:** ${voiceChannels.length} من أصل ${roomCount} مطلوبة`,
+                `**Kickable bots:** ${targets.length}`,
+                notKickable ? `**Blocked by role hierarchy:** ${notKickable} بوت لا يمكن طرده بسبب ترتيب الرتب` : null,
                 '',
-                '**القنوات حسب ترتيبها:**',
+                '**Rooms (بالترتيب):**',
                 clipped(channelSummary, 900),
                 '',
-                '**البوتات التي سيحاول الأمر طردها:**',
+                '**Bots to kick:**',
                 botSummary,
                 '',
                 'سيُزال البوت من السيرفر، لكنه يستطيع العودة بدعوة جديدة. هذا الأمر لا يحظر الحساب.',
@@ -115,12 +115,12 @@ module.exports = {
         const makeButtons = disabled => new ActionRowBuilder().addComponents(
             new ButtonBuilder()
                 .setCustomId(confirmId)
-                .setLabel('تأكيد الطرد')
+                .setLabel('Confirm Kick')
                 .setStyle(ButtonStyle.Danger)
                 .setDisabled(disabled || targets.length === 0),
             new ButtonBuilder()
                 .setCustomId(cancelId)
-                .setLabel('إلغاء')
+                .setLabel('Cancel')
                 .setStyle(ButtonStyle.Secondary)
                 .setDisabled(disabled),
         );
@@ -164,12 +164,12 @@ module.exports = {
 
             const result = new EmbedBuilder()
                 .setColor(getEmbedColor(client))
-                .setTitle('اكتملت عملية bots')
+                .setTitle('Bots Command Completed')
                 .setDescription([
-                    `**الفئة:** <#${category.id}>`,
-                    `**القنوات المفحوصة:** ${voiceChannels.length}`,
-                    `**تم طردهم:** ${kicked}`,
-                    `**تعذر طردهم أو لم يعودوا في القنوات المحددة:** ${failed + notKickable}`,
+                    `**Category:** <#${category.id}>`,
+                    `**Rooms scanned:** ${voiceChannels.length}`,
+                    `**Kicked:** ${kicked}`,
+                    `**Not kicked:** ${failed + notKickable} (تعذر طردهم أو لم يعودوا في الرومات المحددة)`,
                     '',
                     'الطرد يزيل البوت من السيرفر، لكنه لا يمنعه من العودة بدعوة جديدة.',
                 ].join('\n'));
