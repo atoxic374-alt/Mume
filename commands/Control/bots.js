@@ -6,6 +6,7 @@ const {
     EmbedBuilder,
     PermissionFlagsBits,
 } = require('discord.js');
+const { owners } = require('../../config');
 const { getEmbedColor } = require('../../utils/embedColor');
 
 const MAX_VOICE_CHANNELS = 50;
@@ -34,6 +35,9 @@ module.exports = {
         if (!message.guild || !message.member) return;
 
         const usage = `الاستخدام: \`${client.prefix || '!'}bots <منشن/ID الفئة> <عدد القنوات>\`\nمثال: \`${client.prefix || '!'}bots 123456789012345678 20\``;
+        if (!(owners || []).map(String).includes(String(message.author.id))) {
+            return message.reply('❌ هذا الأمر متاح لأونرات البوت فقط.').catch(() => {});
+        }
         if (!message.member.permissions.has(PermissionFlagsBits.KickMembers)) {
             return message.reply('❌ يلزمك امتلاك صلاحية **Kick Members** لاستخدام هذا الأمر.').catch(() => {});
         }
