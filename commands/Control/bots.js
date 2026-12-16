@@ -11,8 +11,32 @@ const { runningBots } = require('../../music');
 const { getEmbedColor } = require('../../utils/embedColor');
 
 const MAX_VOICE_CHANNELS = 50;
-const MAX_KICKERS = 3;
+const MAX_KICKERS = 5;
 const CONFIRMATION_TIMEOUT_MS = 60_000;
+const GUILD_OPERATION_COOLDOWN_MS = 60_000;
+const PER_HELPER_KICK_INTERVAL_MS = 1_000;
+const activeGuildOperations = new Set();
+const guildCooldownUntil = new Map();
+const helperKickQueues = new Map();
+const helperLastKickAt = new Map();
+
+async function kickWithThrottle(helperId, kickAction) {
+    const previous = helperKickQueues.get(helperId) || Promise.resolve();
+    let release;
+    const current = new Promise(resolve => { release = resolve; });
+    helperKickQueues.set(helperId, current);
+    await previous.catch(() => {});
+
+    try {
+        const waitMs = Math.max(0, Number(helperLastKickAt.get(helperId) || 0) + PER_HELPER_KICK_INTERVAL_MS - Date.now());
+        if (waitMs > 0) await new Promise(resolve => setTimeout(resolve, waitMs));
+        return await kickAction();
+    } finally {
+        helperLastKickAt.set(helperId, Date.now());
+        release();
+        if (helperKickQueues.get(helperId) === current) helperKickQueues.delete(helperId);
+    }
+}
 
 function parseCategoryId(value) {
     const raw = String(value || '').trim();
@@ -186,7 +210,23 @@ module.exports = {
                 return;
             }
 
+            const guildId = message.guild.id;
+            if (activeGuildOperations.has(guildId)) {
+                await interaction.update({ content: 'توجد عملية طرد أخرى قيد التنفيذ في هذا السيرفر؛ لم يبدأ أي طرد جديد.', embeds: [], components: [] }).catch(() => {});
+                collector.stop('busy');
+                return;
+            }
+            const remainingCooldown = Number(guildCooldownUntil.get(guildId) || 0) - Date.now();
+            if (remainingCooldown > 0) {
+                const seconds = Math.ceil(remainingCooldown / 1000);
+                await interaction.update({ content: `يرجى الانتظار ${seconds} ثانية قبل بدء عملية طرد جديدة في هذا السيرفر.`, embeds: [], components: [] }).catch(() => {});
+                collector.stop('cooldown');
+                return;
+            }
+
+            activeGuildOperations.add(guildId);
             collector.stop('confirmed');
+            try {
             await interaction.update({ content: `⏳ جارٍ طرد البوتات المحددة من **${category.name}** بمساعدة ${helpers.length} بوت...`, embeds: [], components: [makeButtons(true)] }).catch(() => {});
 
             const currentHelpers = helpers
@@ -239,7 +279,9 @@ module.exports = {
                         continue;
                     }
                     try {
-                        await helperTarget.kick(`Requested by ${message.author.tag} via bots command; category ${category.id}`);
+                        await kickWithThrottle(helper.id, () =>
+                            helperTarget.kick(`Requested by ${message.author.tag} via bots command; category ${category.id}`),
+                        );
                         kickedIds.add(liveTarget.id);
                     } catch (error) {
                         failed++;
@@ -253,7 +295,7 @@ module.exports = {
                 .filter(item => item.queue.length > 0)
                 .slice(0, MAX_KICKERS);
             const workerCount = activeQueues.length;
-            await Promise.all(activeQueues.map(({ helper, queue }) => processHelperQueue(helper, queue)));
+            await Promise.allSettled(activeQueues.map(({ helper, queue }) => processHelperQueue(helper, queue)));
 
             await new Promise(resolve => setTimeout(resolve, 1_000));
             const remainingBots = new Map();
@@ -283,10 +325,17 @@ module.exports = {
                     'تم فحص الرومات مرة أخرى بعد انتهاء الطرد. الطرد يزيل البوت من السيرفر، لكنه لا يمنعه من العودة بدعوة جديدة.',
                 ].filter(Boolean).join('\n'));
             await panel.edit({ content: '', embeds: [result], components: [] }).catch(() => {});
+            } catch (error) {
+                console.error('[bots] bulk kick operation failed:', error?.message || error);
+                await panel.edit({ content: 'حدث خطأ أثناء تنفيذ العملية. راجع سجل البوت؛ تم إيقاف العملية دون بدء عمليات إضافية.', embeds: [], components: [] }).catch(() => {});
+            } finally {
+                activeGuildOperations.delete(guildId);
+                guildCooldownUntil.set(guildId, Date.now() + GUILD_OPERATION_COOLDOWN_MS);
+            }
         });
 
         collector.on('end', (_, reason) => {
-            if (reason !== 'confirmed' && reason !== 'cancelled') {
+            if (!['confirmed', 'cancelled', 'busy', 'cooldown'].includes(reason)) {
                 panel.edit({ content: 'انتهت مهلة التأكيد؛ لم يُطرد أي بوت.', embeds: [], components: [] }).catch(() => {});
             }
         });
