@@ -7,9 +7,11 @@ const {
     PermissionFlagsBits,
 } = require('discord.js');
 const { owners } = require('../../config');
+const { runningBots } = require('../../music');
 const { getEmbedColor } = require('../../utils/embedColor');
 
 const MAX_VOICE_CHANNELS = 50;
+const MAX_KICKERS = 3;
 const CONFIRMATION_TIMEOUT_MS = 60_000;
 
 function parseCategoryId(value) {
@@ -26,6 +28,42 @@ function isVoiceChannel(channel) {
 function clipped(value, max = 1000) {
     const text = String(value || '');
     return text.length > max ? `${text.slice(0, max - 1)}…` : text;
+}
+
+async function resolveKickHelpers(mainClient, guildId) {
+    const clients = [mainClient, ...runningBots.values()];
+    const seen = new Set();
+    const candidates = [];
+
+    for (const botClient of clients) {
+        const botId = botClient?.user?.id;
+        if (!botId || seen.has(botId) || botClient.isReady?.() === false) continue;
+        seen.add(botId);
+
+        const guild = botClient.guilds?.cache?.get(guildId);
+        if (!guild) continue;
+
+        const me = guild.members.me || guild.members.cache.get(botId);
+        if (!me?.permissions?.has(PermissionFlagsBits.KickMembers)) continue;
+
+        candidates.push({ client: botClient, guild, me, id: botId, isMain: botId === mainClient.user?.id });
+    }
+
+    const mainHelper = candidates.find(helper => helper.isMain);
+    const subHelpers = candidates
+        .filter(helper => !helper.isMain)
+        .sort((a, b) => b.me.roles.highest.position - a.me.roles.highest.position || a.id.localeCompare(b.id));
+    return [mainHelper, ...subHelpers].filter(Boolean).slice(0, MAX_KICKERS);
+}
+
+function helperCanKick(helper, target, guildOwnerId) {
+    if (!helper?.me?.permissions?.has(PermissionFlagsBits.KickMembers)) return false;
+    if (!target?.user?.bot || target.id === helper.id || target.id === guildOwnerId) return false;
+    try {
+        return helper.me.roles.highest.comparePositionTo(target.roles.highest) > 0;
+    } catch {
+        return false;
+    }
 }
 
 module.exports = {
@@ -48,11 +86,6 @@ module.exports = {
             return message.reply(`${usage}\nالعدد يجب أن يكون من 1 إلى ${MAX_VOICE_CHANNELS}.`).catch(() => {});
         }
 
-        const me = message.guild.members.me || await message.guild.members.fetch(client.user.id).catch(() => null);
-        if (!me?.permissions.has(PermissionFlagsBits.KickMembers)) {
-            return message.reply('❌ البوت نفسه يحتاج إلى صلاحية **Kick Members** في هذا السيرفر.').catch(() => {});
-        }
-
         const category = await message.guild.channels.fetch(categoryId).catch(() => null);
         if (!category || category.type !== ChannelType.GuildCategory) {
             return message.reply('❌ لم أجد كاتوقري صالحة بهذا المنشن أو الـ ID.').catch(() => {});
@@ -68,22 +101,29 @@ module.exports = {
             return message.reply(`لا توجد رومات صوتية داخل الكاتوقري **${category.name}**.`).catch(() => {});
         }
 
+        const helpers = await resolveKickHelpers(client, message.guild.id);
+        if (!helpers.length) {
+            return message.reply('❌ لا يوجد بوت متصل داخل السيرفر لديه صلاحية **Kick Members**. أضف الصلاحية للبوت الأساسي أو لأحد البوتات الفرعية المتصلة.').catch(() => {});
+        }
+
+        const helperIds = new Set(helpers.map(helper => helper.id));
         const scannedIds = new Set(voiceChannels.map(channel => channel.id));
-        const targetsById = new Map();
-        let notKickable = 0;
+        const allBotTargets = new Map();
 
         for (const channel of voiceChannels) {
             for (const member of channel.members.values()) {
-                if (!member.user.bot || member.id === client.user.id) continue;
-                if (!member.kickable) {
-                    notKickable++;
-                    continue;
-                }
-                targetsById.set(member.id, member);
+                if (!member.user.bot || member.id === client.user.id || helperIds.has(member.id)) continue;
+                allBotTargets.set(member.id, member);
             }
         }
 
-        const targets = [...targetsById.values()];
+        let notKickable = 0;
+        const targets = [...allBotTargets.values()].filter(member => {
+            const canBeKicked = helpers.some(helper => helperCanKick(helper, member, message.guild.ownerId));
+            if (!canBeKicked) notKickable++;
+            return canBeKicked;
+        });
+
         const channelSummary = voiceChannels
             .map((channel, index) => `${index + 1}. <#${channel.id}>`)
             .join('\n');
@@ -91,6 +131,9 @@ module.exports = {
             ? clipped(targets.slice(0, 15).map(member => `• ${member.user.tag || member.user.username} (<@${member.id}>)`).join('\n'), 900)
                 + (targets.length > 15 ? `\n… و${targets.length - 15} بوتًا آخر.` : '')
             : 'لم يتم العثور على بوتات قابلة للطرد في الرومات المحددة.';
+        const helperSummary = helpers
+            .map(helper => `${helper.client.user.tag || helper.client.user.username}${helper.id === client.user.id ? ' (Main)' : ' (Sub)'}`)
+            .join('، ');
 
         const embed = new EmbedBuilder()
             .setColor(getEmbedColor(client))
@@ -99,7 +142,8 @@ module.exports = {
                 `**Category:** <#${category.id}>`,
                 `**Rooms scanned:** ${voiceChannels.length} من أصل ${roomCount} مطلوبة`,
                 `**Kickable bots:** ${targets.length}`,
-                notKickable ? `**Blocked by role hierarchy:** ${notKickable} بوت لا يمكن طرده بسبب ترتيب الرتب` : null,
+                `**Helpers:** ${helpers.length} (بحد أقصى ${MAX_KICKERS}) — ${helperSummary}`,
+                notKickable ? `**Blocked by role hierarchy:** ${notKickable} بوت لا يستطيع أي بوت مساعد طرده بسبب ترتيب الرتب` : null,
                 '',
                 '**Rooms (بالترتيب):**',
                 clipped(channelSummary, 900),
@@ -107,7 +151,7 @@ module.exports = {
                 '**Bots to kick:**',
                 botSummary,
                 '',
-                'سيُزال البوت من السيرفر، لكنه يستطيع العودة بدعوة جديدة. هذا الأمر لا يحظر الحساب.',
+                'يوزع الأمر الأهداف على البوت الأساسي والبوتات الفرعية المؤهلة. وإذا تعذر استخدام الأساسي، يعتمد على البوتات الفرعية المتاحة. سيُزال البوت من السيرفر، لكنه يستطيع العودة بدعوة جديدة؛ هذا الأمر لا يحظر الحساب.',
             ].filter(Boolean).join('\n'));
 
         const confirmId = `bots_kick_confirm_${message.id}`;
@@ -142,25 +186,73 @@ module.exports = {
             }
 
             collector.stop('confirmed');
-            await interaction.update({ content: `⏳ جارٍ طرد البوتات المحددة من **${category.name}**...`, embeds: [], components: [makeButtons(true)] }).catch(() => {});
+            await interaction.update({ content: `⏳ جارٍ طرد البوتات المحددة من **${category.name}** بمساعدة ${helpers.length} بوت...`, embeds: [], components: [makeButtons(true)] }).catch(() => {});
 
-            let kicked = 0;
-            let failed = 0;
-            for (const originalMember of targets) {
-                const member = await message.guild.members.fetch(originalMember.id).catch(() => null);
-                if (!member || !member.user.bot || member.id === client.user.id) continue;
-                if (!member.voice?.channelId || !scannedIds.has(member.voice.channelId) || !member.kickable) {
+            const currentHelpers = helpers
+                .map(helper => {
+                    if (helper.client.isReady?.() === false) return null;
+                    const guild = helper.client.guilds.cache.get(message.guild.id);
+                    const me = guild?.members.me || guild?.members.cache.get(helper.id);
+                    if (!guild || !me?.permissions?.has(PermissionFlagsBits.KickMembers)) return null;
+                    return { ...helper, guild, me };
+                })
+                .filter(Boolean);
+            const kickedIds = new Set();
+            let failed = notKickable;
+            const queues = new Map(currentHelpers.map(helper => [helper.id, []]));
+            for (const target of targets) {
+                const eligibleHelpers = currentHelpers.filter(helper =>
+                    helperCanKick(helper, target, message.guild.ownerId),
+                );
+                if (!eligibleHelpers.length) {
                     failed++;
                     continue;
                 }
-                try {
-                    await member.kick(`Requested by ${message.author.tag} via bots command; category ${category.id}`);
-                    kicked++;
-                } catch (error) {
-                    failed++;
-                    console.warn(`[bots] failed to kick bot ${member.id}:`, error?.message || error);
+                const helper = eligibleHelpers.reduce((leastBusy, candidate) =>
+                    queues.get(candidate.id).length < queues.get(leastBusy.id).length ? candidate : leastBusy,
+                );
+                queues.get(helper.id).push(target);
+            }
+
+            async function processHelperQueue(helper, queue) {
+                for (const originalTarget of queue) {
+                    const liveTarget = await message.guild.members.fetch(originalTarget.id).catch(() => null);
+                    if (!liveTarget || !liveTarget.user.bot) continue;
+                    if (!liveTarget.voice?.channelId || !scannedIds.has(liveTarget.voice.channelId)) {
+                        failed++;
+                        continue;
+                    }
+                    if (!helperCanKick(helper, liveTarget, message.guild.ownerId)) {
+                        failed++;
+                        continue;
+                    }
+
+                    const helperGuild = helper.client.guilds.cache.get(message.guild.id);
+                    if (!helperGuild) {
+                        failed++;
+                        continue;
+                    }
+                    const helperTarget = await helperGuild.members.fetch(liveTarget.id).catch(() => null);
+                    if (!helperTarget?.user?.bot || !helperTarget.kickable) {
+                        failed++;
+                        continue;
+                    }
+                    try {
+                        await helperTarget.kick(`Requested by ${message.author.tag} via bots command; category ${category.id}`);
+                        kickedIds.add(liveTarget.id);
+                    } catch (error) {
+                        failed++;
+                        console.warn(`[bots] ${helper.client.user.username} failed to kick ${liveTarget.id}:`, error?.message || error);
+                    }
                 }
             }
+
+            const activeQueues = currentHelpers
+                .map(helper => ({ helper, queue: queues.get(helper.id) }))
+                .filter(item => item.queue.length > 0)
+                .slice(0, MAX_KICKERS);
+            const workerCount = activeQueues.length;
+            await Promise.all(activeQueues.map(({ helper, queue }) => processHelperQueue(helper, queue)));
 
             const result = new EmbedBuilder()
                 .setColor(getEmbedColor(client))
@@ -168,8 +260,9 @@ module.exports = {
                 .setDescription([
                     `**Category:** <#${category.id}>`,
                     `**Rooms scanned:** ${voiceChannels.length}`,
-                    `**Kicked:** ${kicked}`,
-                    `**Not kicked:** ${failed + notKickable} (تعذر طردهم أو لم يعودوا في الرومات المحددة)`,
+                    `**Helpers used:** ${workerCount} من البوت الأساسي والفرعي`,
+                    `**Kicked:** ${kickedIds.size}`,
+                    `**Not kicked:** ${failed} (تعذر طردهم أو لم يعودوا في الرومات المحددة)`,
                     '',
                     'الطرد يزيل البوت من السيرفر، لكنه لا يمنعه من العودة بدعوة جديدة.',
                 ].join('\n'));
