@@ -30,7 +30,7 @@ function clipped(value, max = 1000) {
     return text.length > max ? `${text.slice(0, max - 1)}…` : text;
 }
 
-async function resolveKickHelpers(mainClient, guildId) {
+async function resolveKickHelpers(mainClient, guildId, helperLimit = MAX_KICKERS) {
     const clients = [mainClient, ...runningBots.values()];
     const seen = new Set();
     const candidates = [];
@@ -53,7 +53,7 @@ async function resolveKickHelpers(mainClient, guildId) {
     const subHelpers = candidates
         .filter(helper => !helper.isMain)
         .sort((a, b) => b.me.roles.highest.position - a.me.roles.highest.position || a.id.localeCompare(b.id));
-    return [mainHelper, ...subHelpers].filter(Boolean).slice(0, MAX_KICKERS);
+    return [mainHelper, ...subHelpers].filter(Boolean).slice(0, helperLimit);
 }
 
 function helperCanKick(helper, target, guildOwnerId) {
@@ -101,7 +101,8 @@ module.exports = {
             return message.reply(`لا توجد رومات صوتية داخل الكاتوقري **${category.name}**.`).catch(() => {});
         }
 
-        const helpers = await resolveKickHelpers(client, message.guild.id);
+        const helperLimit = Math.min(MAX_KICKERS, Math.max(1, Math.ceil(voiceChannels.length / 5)));
+        const helpers = await resolveKickHelpers(client, message.guild.id, helperLimit);
         if (!helpers.length) {
             return message.reply('❌ لا يوجد بوت متصل داخل السيرفر لديه صلاحية **Kick Members**. أضف الصلاحية للبوت الأساسي أو لأحد البوتات الفرعية المتصلة.').catch(() => {});
         }
@@ -142,7 +143,7 @@ module.exports = {
                 `**Category:** <#${category.id}>`,
                 `**Rooms scanned:** ${voiceChannels.length} من أصل ${roomCount} مطلوبة`,
                 `**Kickable bots:** ${targets.length}`,
-                `**Helpers:** ${helpers.length} (بحد أقصى ${MAX_KICKERS}) — ${helperSummary}`,
+                `**Helpers:** ${helpers.length} من ${helperLimit} متاحة حسب عدد الرومات — ${helperSummary}`,
                 notKickable ? `**Blocked by role hierarchy:** ${notKickable} بوت لا يستطيع أي بوت مساعد طرده بسبب ترتيب الرتب` : null,
                 '',
                 '**Rooms (بالترتيب):**',
@@ -254,6 +255,19 @@ module.exports = {
             const workerCount = activeQueues.length;
             await Promise.all(activeQueues.map(({ helper, queue }) => processHelperQueue(helper, queue)));
 
+            await new Promise(resolve => setTimeout(resolve, 1_000));
+            const remainingBots = new Map();
+            for (const channel of voiceChannels) {
+                for (const member of channel.members.values()) {
+                    if (!member.user.bot || member.id === client.user.id || helperIds.has(member.id)) continue;
+                    remainingBots.set(member.id, member);
+                }
+            }
+            const remainingSummary = [...remainingBots.values()]
+                .slice(0, 10)
+                .map(member => `• ${member.user.tag || member.user.username} (<@${member.id}>)`)
+                .join('\n');
+
             const result = new EmbedBuilder()
                 .setColor(getEmbedColor(client))
                 .setTitle('Bots Command Completed')
@@ -263,9 +277,11 @@ module.exports = {
                     `**Helpers used:** ${workerCount} من البوت الأساسي والفرعي`,
                     `**Kicked:** ${kickedIds.size}`,
                     `**Not kicked:** ${failed} (تعذر طردهم أو لم يعودوا في الرومات المحددة)`,
+                    `**Remaining after check:** ${remainingBots.size}`,
+                    remainingSummary ? `**Still in scanned rooms:**\n${remainingSummary}` : null,
                     '',
-                    'الطرد يزيل البوت من السيرفر، لكنه لا يمنعه من العودة بدعوة جديدة.',
-                ].join('\n'));
+                    'تم فحص الرومات مرة أخرى بعد انتهاء الطرد. الطرد يزيل البوت من السيرفر، لكنه لا يمنعه من العودة بدعوة جديدة.',
+                ].filter(Boolean).join('\n'));
             await panel.edit({ content: '', embeds: [result], components: [] }).catch(() => {});
         });
 
